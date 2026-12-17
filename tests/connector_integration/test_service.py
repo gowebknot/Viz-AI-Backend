@@ -11,7 +11,7 @@ from app.connector_integration import service
 from app.connector_integration.tokens import hash_token
 from app.models.schema_models import DatabaseConnectionModel, ExternalConnectorModel
 
-from .payloads import mall_schema
+from .payloads import mall_schema, oracle_schema
 
 
 @pytest.fixture
@@ -26,6 +26,20 @@ def test_creating_a_connector_makes_a_credential_free_datasource(db, created):
     assert connection.db_connection_string is None and connection.db_password is None
     assert connection.db_schema is None and connection.status is False
     assert connector.status == "offline" and connector.schema_hash is None
+
+
+def test_an_oracle_connector_gets_the_oracle_db_type(db, project, user):
+    created = service.create_connector(
+        db, project_id=project.id, user_id=user.id, name="Acme Oracle", consent_given=None, dialect="oracle"
+    )
+    assert created.connector.dialect == "oracle"
+    assert created.connection.db_type == "oracledb"  # the name the direct flow and the LLM service use
+
+
+def test_an_unknown_dialect_is_refused(db, project, user):
+    with pytest.raises(HTTPException) as raised:
+        service.create_connector(db, project_id=project.id, user_id=user.id, name="x", consent_given=None, dialect="mysql")
+    assert raised.value.status_code == 400
 
 
 def test_only_a_hash_of_the_token_is_stored(db, created):
@@ -188,6 +202,21 @@ class TestStoreSchema:
         db.commit()
         with pytest.raises(LookupError):
             service.store_schema(db, str(created.connector.id), mall_schema())
+
+    def test_refuses_a_schema_from_another_kind_of_database(self, db, created):
+        with pytest.raises(service.SchemaRejected, match="created for postgres, but its agent reads oracle"):
+            service.store_schema(db, str(created.connector.id), oracle_schema(str(created.connector.id)))
+        assert db.get(DatabaseConnectionModel, created.connection.id).db_schema is None
+
+    def test_saves_an_oracle_schema_for_an_oracle_connector(self, db, project, user):
+        ora = service.create_connector(
+            db, project_id=project.id, user_id=user.id, name="Acme Oracle", consent_given=None, dialect="oracle"
+        )
+        cid = str(ora.connector.id)
+        stored = service.store_schema(db, cid, oracle_schema(cid))
+        assert stored.table_count == 2
+        saved = json.loads(db.get(DatabaseConnectionModel, ora.connection.id).db_schema)
+        assert [t["name"] for t in saved["tables"]] == ["ORDERS", "REF.REGIONS"]
 
 
 def test_list_connectors_is_per_project(db, project, user, created):

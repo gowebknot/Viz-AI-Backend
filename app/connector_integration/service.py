@@ -27,6 +27,11 @@ from app.services.ds_graph import DSGraphBuilder
 logger = logging.getLogger(__name__)
 
 DEFAULT_DIALECT = "postgres"
+# A connector's dialect -> the db_type the rest of VizAI uses for that database. The direct flow
+# saves Oracle as "oracledb", and the LLM service picks its SQL rules from db_type.
+DB_TYPE_FOR_DIALECT = {"postgres": "postgres", "oracle": "oracledb"}
+
+
 def _utcnow() -> datetime:
     """Naive UTC, like every other DateTime column in this schema."""
     return datetime.now(timezone.utc).replace(tzinfo=None)
@@ -56,13 +61,25 @@ class StoredSchema:
     schema_hash: str
 
 
+class SchemaRejected(Exception):
+    """The schema cannot be saved for this connector. The message is safe to show."""
+
+
 # ---- onboarding ----------------------------------------------------------------
 
 
 def create_connector(
-    db: Session, *, project_id: UUID, user_id: UUID | None, name: str, consent_given: bool | None
+    db: Session,
+    *,
+    project_id: UUID,
+    user_id: UUID | None,
+    name: str,
+    consent_given: bool | None,
+    dialect: str = DEFAULT_DIALECT,
 ) -> CreatedConnector:
     """A connector plus its datasource row (no connection string, no schema yet, offline)."""
+    if dialect not in DB_TYPE_FOR_DIALECT:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Unsupported database type")
     if db.query(ProjectModel.id).filter(ProjectModel.id == project_id).first() is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Project not found")
     # Same rule as the direct flow: datasource names are unique.
@@ -71,7 +88,12 @@ def create_connector(
 
     token = new_token()
     connector = ExternalConnectorModel(
-        id=uuid4(), project_id=project_id, name=name, token_hash=hash_token(token), created_by=user_id
+        id=uuid4(),
+        project_id=project_id,
+        name=name,
+        token_hash=hash_token(token),
+        created_by=user_id,
+        dialect=dialect,  # what it was created for; a schema from another dialect is refused
     )
     connection = DatabaseConnectionModel(
         id=uuid4(),
@@ -79,7 +101,7 @@ def create_connector(
         db_connection_string=None,
         db_schema=None,
         project_id=project_id,
-        db_type=DEFAULT_DIALECT,  # the real dialect: the LLM service picks SQL syntax from it
+        db_type=DB_TYPE_FOR_DIALECT[dialect],  # the real dialect: the LLM service picks SQL syntax from it
         connection_mode="connector",
         connector_id=connector.id,
         consent_given=bool(consent_given) if consent_given is not None else False,
@@ -208,12 +230,18 @@ def store_schema(db: Session, connector_id: str, payload: Any) -> StoredSchema:
     """Map the pushed schema to the direct flow's shape and save it on the connector's datasource.
 
     Saved exactly like extract_tables_in_background does: db_schema (JSON text) and ds_graph_json.
-    Raises LookupError when the connector or its datasource no longer exists.
+    Raises LookupError when the connector or its datasource no longer exists, and SchemaRejected
+    when the agent reads another kind of database.
     """
     connector = db.get(ExternalConnectorModel, UUID(connector_id))
     connection = get_connection_for(db, UUID(connector_id)) if connector else None
     if connector is None or connection is None or connector.status == "revoked":
         raise LookupError("connector or its datasource no longer exists")
+    if DB_TYPE_FOR_DIALECT.get(payload.dialect) != connection.db_type:
+        # An agent pointed at another kind of database: VizAI would write the wrong SQL for it.
+        raise SchemaRejected(
+            f"this connector was created for {connection.db_type}, but its agent reads {payload.dialect}"
+        )
 
     structure = schema_mapper.map_schema(payload)
     graph = DSGraphBuilder(db_type=connection.db_type).build(structure)

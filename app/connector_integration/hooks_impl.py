@@ -73,7 +73,7 @@ class VizAIConnectorHooks:
         )
         try:
             stored = await self._run(service.store_schema, connector_id, schema)
-        except LookupError as exc:
+        except (LookupError, service.SchemaRejected) as exc:
             progress.emit(connector_id, {"type": "error", "message": str(exc)})
             return SchemaVerdict(accepted=False, schema_hash=schema.schema_hash, message=str(exc))
         except Exception as exc:

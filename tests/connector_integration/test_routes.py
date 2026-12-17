@@ -109,6 +109,15 @@ class TestCreate:
     def test_empty_name_is_a_validation_error(self, client, project):
         assert client.post(f"{BASE}/projects/{project.id}", json={"connection_name": ""}).status_code == 422
 
+    def test_an_oracle_connector_can_be_created(self, client, project):
+        r = client.post(f"{BASE}/projects/{project.id}", json={"connection_name": "Acme Oracle", "dialect": "oracle"})
+        assert r.status_code == 201 and r.json()["dialect"] == "oracle"
+        progress.forget(r.json()["connectorId"])
+
+    def test_an_unsupported_dialect_is_a_validation_error(self, client, project):
+        r = client.post(f"{BASE}/projects/{project.id}", json={"connection_name": "x", "dialect": "mysql"})
+        assert r.status_code == 422
+
     def test_a_user_without_access_cannot_create(self, db, project, stranger, gateway):
         assert create(make_client(db, stranger), project).status_code == 403
 

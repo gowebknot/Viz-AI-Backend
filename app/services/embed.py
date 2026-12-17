@@ -9,6 +9,7 @@ stateless embed JWT sessions, and embed data retrieval.
 import hashlib
 import hmac
 import logging
+import re
 import time
 from datetime import date as _date_type, datetime, timedelta, timezone
 from decimal import Decimal
@@ -653,12 +654,31 @@ def _build_date_filtered_query(
     )
 
 
+_PLAIN_ORACLE_NAME = re.compile(r"^[A-Za-z][A-Za-z0-9_$#]{0,127}$")
+
+
+def _is_oracle(connection) -> bool:
+    return "oracle" in (connection.db_type or "").lower()
+
+
+def _oracle_column(name: str) -> str:
+    """A result column for Oracle SQL. Oracle upper-cases an unquoted alias, so a plain name is
+    quoted in upper case (order_month -> "ORDER_MONTH"). Any other name is quoted exactly, with
+    its double quotes doubled, so it cannot end the identifier."""
+    if _PLAIN_ORACLE_NAME.match(name):
+        return f'"{name.upper()}"'
+    return '"' + name.replace('"', '""') + '"'
+
+
 async def _connector_infer_date_column(connection, chart) -> Optional[str]:
     """The first column of the chart's query, when the chart has no stored x_axis."""
     clean_query = chart.query.strip().rstrip(";")
-    probe = await run_connector_query(
-        connection, f"SELECT * FROM ({clean_query}) AS _embed_infer_subq LIMIT 1"
-    )
+    if _is_oracle(connection):
+        # Oracle has no LIMIT and does not allow AS before a subquery's alias.
+        sql = f"SELECT * FROM ({clean_query}) _embed_infer_subq FETCH FIRST 1 ROWS ONLY"
+    else:
+        sql = f"SELECT * FROM ({clean_query}) AS _embed_infer_subq LIMIT 1"
+    probe = await run_connector_query(connection, sql)
     return probe.column_names[0] if probe.column_names else None
 
 
@@ -683,17 +703,24 @@ async def _connector_embed_chart_data(
             end_date_val = _validate_iso_date(end_date, "end_date")
             # The gateway takes SQL text with no bind parameters. These two values are safe to
             # inline: _validate_iso_date returned them as YYYY-MM-DD.
-            sql_to_run = (
-                _build_date_filtered_query(
-                    base_query=chart.query,
-                    date_column=date_col,
-                    db_type=connection.db_type,
-                    start_date=start_date_val,
-                    end_date=end_date_val,
+            if _is_oracle(connection):
+                sql_to_run = (
+                    f'SELECT * FROM ({chart.query.strip().rstrip(";")}) _embed_subq '
+                    f"WHERE TRUNC({_oracle_column(date_col)}) "
+                    f"BETWEEN DATE '{start_date_val}' AND DATE '{end_date_val}'"
                 )
-                .replace(":start_date", f"'{start_date_val}'")
-                .replace(":end_date", f"'{end_date_val}'")
-            )
+            else:
+                sql_to_run = (
+                    _build_date_filtered_query(
+                        base_query=chart.query,
+                        date_column=date_col,
+                        db_type=connection.db_type,
+                        start_date=start_date_val,
+                        end_date=end_date_val,
+                    )
+                    .replace(":start_date", f"'{start_date_val}'")
+                    .replace(":end_date", f"'{end_date_val}'")
+                )
         outcome = await run_connector_query(connection, sql_to_run)
     except ConnectorSqlFailed as e:
         logger.error(f"[EMBED] Connector chart query FAILED for chart {str(chart_id)[:8]}...")
@@ -718,10 +745,7 @@ async def _connector_embed_chart_data(
 
 
 async def _connector_embed_date_range(connection, chart) -> dict:
-    """get_embed_chart_date_range for a connector datasource, with the same response.
-
-    The expressions are the Postgres ones: the agent supports Postgres only for now.
-    """
+    """get_embed_chart_date_range for a connector datasource, with the same response."""
     date_col = chart.x_axis
     try:
         if not date_col:
@@ -734,11 +758,19 @@ async def _connector_embed_date_range(connection, chart) -> dict:
                 "is_time_based": bool(chart.is_time_based),
             }
         clean_query = chart.query.strip().rstrip(";")
-        outcome = await run_connector_query(
-            connection,
-            f'SELECT MIN("{date_col}"::date) AS min_date, MAX("{date_col}"::date) AS max_date '
-            f'FROM ({clean_query}) AS _embed_range_subq',
-        )
+        if _is_oracle(connection):
+            column = _oracle_column(date_col)
+            sql = (
+                f"SELECT TO_CHAR(MIN(TRUNC({column})), 'YYYY-MM-DD') AS min_date, "
+                f"TO_CHAR(MAX(TRUNC({column})), 'YYYY-MM-DD') AS max_date "
+                f"FROM ({clean_query}) _embed_range_subq"
+            )
+        else:
+            sql = (
+                f'SELECT MIN("{date_col}"::date) AS min_date, MAX("{date_col}"::date) AS max_date '
+                f'FROM ({clean_query}) AS _embed_range_subq'
+            )
+        outcome = await run_connector_query(connection, sql)
     except ConnectorSqlFailed:
         # Like the direct path: a date range that cannot be worked out is not an error.
         return {"min_date": None, "max_date": None, "date_column": date_col, "is_time_based": True}

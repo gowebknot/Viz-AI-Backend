@@ -11,7 +11,7 @@ import pytest
 from app.connector_integration import schema_mapper
 from app.connector_integration.schema_mapper import normalize_type
 
-from .payloads import mall_schema
+from .payloads import mall_schema, oracle_schema
 
 TABLE_KEYS = {"name", "catalog", "schema", "table", "columns", "primary_keys", "foreign_keys"}
 
@@ -96,6 +96,17 @@ def test_a_clashing_table_name_is_qualified_but_a_unique_one_stays_bare():
     assert "stores" in names  # unique: bare, like the direct flow
 
 
+def test_oracle_types_are_kept_as_oracle_writes_them():
+    orders = schema_mapper.map_schema(oracle_schema())["tables"][0]
+    assert [c["type"] for c in orders["columns"]] == ["NUMBER(9)", "NUMBER(12,2)", "VARCHAR2(20)", "TIMESTAMP(6)"]
+
+
+def test_oracle_tables_outside_the_current_schema_are_qualified():
+    orders, regions = schema_mapper.map_schema(oracle_schema())["tables"]
+    assert orders["name"] == "ORDERS" and orders["schema"] is None  # resolves in CURRENT_SCHEMA
+    assert regions["name"] == "REF.REGIONS" and regions["schema"] == "REF" and regions["table"] == "REGIONS"
+
+
 def test_the_ds_graph_builds_from_the_mapped_schema():
     from app.services.ds_graph import DSGraphBuilder
 
@@ -109,6 +120,9 @@ def test_the_ds_graph_builds_from_the_mapped_schema():
 class TestValidate:
     def test_a_normal_schema_is_fine(self):
         assert schema_mapper.validate(mall_schema()) is None
+
+    def test_an_oracle_schema_is_fine(self):
+        assert schema_mapper.validate(oracle_schema()) is None
 
     def test_other_dialects_are_refused_for_now(self):
         assert "not supported" in schema_mapper.validate(mall_schema(dialect="mysql"))

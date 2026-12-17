@@ -424,6 +424,39 @@ def embed_chart(db, project, user):
 
 
 class TestEmbed:
+    @pytest.fixture
+    def oracle_connector(self, db, project, user):
+        created = service.create_connector(
+            db, project_id=project.id, user_id=user.id, name="Acme Oracle", consent_given=True, dialect="oracle"
+        )
+        return created.connection
+
+    def test_oracle_date_filter_uses_oracle_sql(self, db, oracle_connector, gateway, embed_chart):
+        dashboard, chart = embed_chart(oracle_connector, query="SELECT day, total FROM sales", x_axis="day")
+        asyncio.run(
+            embed.get_embed_chart_data_by_dashboard(
+                dashboard.id, chart.id, db, start_date="2026-01-01", end_date="2026-02-01"
+            )
+        )
+        sql = gateway.calls[0][1]
+        assert sql == (
+            "SELECT * FROM (SELECT day, total FROM sales) _embed_subq "
+            "WHERE TRUNC(\"DAY\") BETWEEN DATE '2026-01-01' AND DATE '2026-02-01'"
+        )
+
+    def test_oracle_date_column_and_range_use_oracle_sql(self, db, oracle_connector, gateway, embed_chart):
+        dashboard, chart = embed_chart(oracle_connector, x_axis=None)
+        gateway.answer = result(["DAY", "TOTAL"], [["2026-01-02", 1]])
+        asyncio.run(embed.get_embed_chart_date_range(dashboard.id, chart.id, db))
+        assert gateway.calls[0][1].endswith("_embed_infer_subq FETCH FIRST 1 ROWS ONLY")
+        assert "LIMIT" not in gateway.calls[0][1] and "AS _embed" not in gateway.calls[0][1]
+        assert "TO_CHAR(MIN(TRUNC(\"DAY\")), 'YYYY-MM-DD')" in gateway.calls[1][1] and "::date" not in gateway.calls[1][1]
+
+    def test_an_odd_oracle_column_name_cannot_end_the_identifier(self, db, oracle_connector, gateway, embed_chart):
+        dashboard, chart = embed_chart(oracle_connector, x_axis='a" OR 1=1 --')
+        asyncio.run(embed.get_embed_chart_date_range(dashboard.id, chart.id, db))
+        assert 'TRUNC("a"" OR 1=1 --")' in gateway.calls[0][1]
+
     def test_chart_data(self, db, connector, gateway, embed_chart):
         dashboard, chart = embed_chart(connector)
         gateway.answer = result(["day", "total"], [[date(2026, 1, 2), Decimal("1.5")]])

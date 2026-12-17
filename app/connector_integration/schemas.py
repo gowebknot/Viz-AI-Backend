@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from datetime import datetime
-from typing import Optional
+from typing import Literal, Optional
 
 from pydantic import BaseModel, Field
 
@@ -11,6 +11,8 @@ from pydantic import BaseModel, Field
 class CreateConnectorRequest(BaseModel):
     connection_name: str = Field(..., min_length=1, max_length=200)
     consent_given: Optional[bool] = None
+    # The database the client's connector reads. Callers that send none get Postgres, as before.
+    dialect: Literal["postgres", "oracle"] = "postgres"
 
 
 class InstallInfo(BaseModel):
