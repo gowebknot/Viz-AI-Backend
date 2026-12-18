@@ -8,12 +8,16 @@ It also includes functions to manage permissions and blacklists.
 It uses FastAPI for routing and SQLAlchemy for database interactions.
 """
 
+import json
+import re
+from typing import Any, Dict, List, Optional, Set
 from uuid import UUID
 
+import httpx
 from fastapi import Depends, HTTPException, Path, status
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
-
+from sqlalchemy import inspect
 from app.core.db import get_db
 from app.models.schema_models import (
     ConnectionTableNameModel,
@@ -37,12 +41,11 @@ from app.schemas import (
     ProjectRequest,
     ReadDataRequest,
     UpdateDashboardRequest,
-    UpdateProjectKpiInfoRequest,
     UpdateProjectRequest,
     UpdateRoleRequest,
 )
 from app.utils.access import require_permission
-from app.utils.constants import Permissions as Permission
+from app.utils.constants import LLM_KPI_URL, Permissions as Permission
 from app.utils.token_parser import get_current_user
 
 
@@ -85,16 +88,29 @@ async def create_project(
         new_project = ProjectModel(
             name=project.name,
             description=project.description,
-            kpi_info=project.kpi_info,
-            prod_desc=project.prod_desc,
+            primary_domain=project.primary_domain,
+            additional_kpis=project.additional_kpis,
             super_user_id=user_id,
         )
 
         db.add(new_project)
         db.flush()
 
-        # Get role ID of "ALL role"
-        role_id = db.query(RoleModel).filter(RoleModel.name == "Super Admin").first().id
+        # Get role ID of "Super Admin" role (should be a global role)
+        super_admin_role = db.query(RoleModel).filter(RoleModel.name == "Super Admin").first()
+        
+        if not super_admin_role:
+            # If Super Admin role doesn't exist, create it as a global role
+            super_admin_role = RoleModel(
+                name="Super Admin",
+                description="Super Admin role with full access to all project resources",
+                is_global=True,
+                project_id=None
+            )
+            db.add(super_admin_role)
+            db.flush()
+        
+        role_id = super_admin_role.id
 
         # Assign role to user in UserProjectRoleModel
         user_project_role = UserProjectRoleModel(
@@ -113,8 +129,8 @@ async def create_project(
                 "id": new_project.id,
                 "name": new_project.name,
                 "description": new_project.description,
-                "kpi_info": new_project.kpi_info,
-                "prod_desc": new_project.prod_desc,
+                "primary_domain": new_project.primary_domain,
+                "additional_kpis": new_project.additional_kpis,
                 "super_user_id": new_project.super_user_id,
                 "created_at": new_project.created_at,
             },
@@ -236,8 +252,8 @@ async def get_projects(
                     "id": str(project.id),
                     "name": project.name,
                     "description": project.description,
-                    "kpi_info": project.kpi_info,
-                    "prod_desc": project.prod_desc,
+                    "primary_domain": project.primary_domain,
+                    "additional_kpis": project.additional_kpis,
                     "super_user_id": str(project.super_user_id),
                     "created_at": project.created_at.isoformat(),
                     "created_at_relative": time_ago_str,
@@ -369,7 +385,9 @@ async def create_dashboard(
 
         # Ensure dashboard title is unique
         dashboard_title = (
-            db.query(DashboardModel).filter(DashboardModel.title == data.title).first()
+            db.query(DashboardModel)
+            .filter(DashboardModel.title == data.dashboard_name)
+            .first()
         )
         if dashboard_title:
             raise HTTPException(
@@ -379,11 +397,12 @@ async def create_dashboard(
 
         # Create new dashboard
         new_dashboard = DashboardModel(
-            title=data.title,
+            title=data.dashboard_name,
             description=data.description,
-            kpi_info=data.kpi_info,
             project_id=project_id,
             created_by=user_id,
+            is_autopilot=data.is_autopilot,
+            kpi_goals=data.kpi_goals,
         )
 
         db.add(new_dashboard)
@@ -539,10 +558,11 @@ async def list_users_all_dashboard(
                     "id": dashboard.id,
                     "title": dashboard.title,
                     "description": dashboard.description,
-                    "kpi_info": dashboard.kpi_info,
                     "project_id": dashboard.project_id,
                     "created_by": dashboard.created_by,
                     "is_favorite": user_dashboard.is_favorite,
+                    "is_autopilot": dashboard.is_autopilot,
+                    "kpi_queries": dashboard.kpi_queries,
                 }
             )
 
@@ -650,10 +670,11 @@ async def update_project(
             project.name = data.name
         if data.description is not None:
             project.description = data.description
-        if data.kpi_info is not None:
-            project.kpi_info = data.kpi_info
-        if data.prod_desc is not None:
-            project.prod_desc = data.prod_desc
+        if data.primary_domain is not None:
+            project.primary_domain = data.primary_domain
+        if getattr(data, "additional_kpis", None) is not None:
+            project.additional_kpis = data.additional_kpis
+        
 
         db.commit()
         db.refresh(project)
@@ -665,90 +686,49 @@ async def update_project(
         ) from e
 
 
-@require_permission(Permission.EDIT_PROJECT)
-async def update_project_kpi_info(
-    project_id: UUID,
-    data: UpdateProjectKpiInfoRequest,
-    db: Session = Depends(get_db),
-    token_payload: dict = Depends(get_current_user),
-):
-    """
-    Update the KPI information for a project.
-    """
-    try:
-        user_id = UUID(token_payload.get("sub"))
-
-        if not user_id:
-            raise HTTPException(
-                status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid token payload"
-            )
-
-        project = db.query(ProjectModel).filter(ProjectModel.id == project_id).first()
-        if not project:
-            raise HTTPException(
-                status_code=status.HTTP_404_NOT_FOUND, detail="Project not found"
-            )
-
-        if data is None:
-            raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                detail="Request body required",
-            )
-
-        project.kpi_info = data.kpi_info
-
-        db.commit()
-        db.refresh(project)
-
-        return {
-            "message": "Project KPI info updated successfully",
-            "project": project,
-        }
-    except Exception as e:
-        db.rollback()
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST, detail=str(e)
-        ) from e
-
 @require_permission(Permission.DELETE_PROJECT)
 async def delete_project(
     project_id: UUID,
     db: Session = Depends(get_db),
     token_payload: dict = Depends(get_current_user),
 ):
-    """
-    Delete a project.
-
-    Args:
-        project_id (UUID): The ID of the project to delete.
-        db (Session): The database session.
-        token_payload (dict): The decoded JWT payload containing user details.
-
-    Returns:
-        dict: A message indicating the successful deletion of the project.
-
-    Raises:
-        HTTPException: If the project is not found or if there are any errors during deletion.
-    """
     try:
         user_id = UUID(token_payload.get("sub"))
-
         if not user_id:
             raise HTTPException(
                 status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid token payload"
             )
 
+        # 1. Fetch the project first to ensure it exists
         project = db.query(ProjectModel).filter(ProjectModel.id == project_id).first()
         if not project:
             raise HTTPException(
                 status_code=status.HTTP_404_NOT_FOUND, detail="Project not found"
             )
 
-        db.delete(project)
-        db.commit()
+        # 2. Check for table existence using Inspector
+        inspector = inspect(db.get_bind())
+        table_exists = "home_insights" in inspector.get_table_names()
 
+        # 3. Remove project membership rows first to avoid FK violations
+        db.query(UserProjectRoleModel).filter(
+            UserProjectRoleModel.project_id == project_id
+        ).delete(synchronize_session=False)
+
+        # 4. Choose deletion strategy
+        if table_exists:
+            # Table exists: safe to use ORM delete which handles Cascades
+            db.delete(project)
+        else:
+            # Table is missing: use a direct Query Delete to bypass relationship checks
+            # This skips the ORM's attempt to verify the home_insights table
+            db.query(ProjectModel).filter(ProjectModel.id == project_id).delete(synchronize_session=False)
+
+        db.commit()
         return {"message": "Project deleted successfully"}
+
     except Exception as e:
+        db.rollback() # Always rollback on error
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST, detail=str(e)
         ) from e
@@ -805,8 +785,6 @@ async def update_dashboard(
             dashboard.title = data.title
         if data.description is not None:
             dashboard.description = data.description
-        if data.kpi_info is not None:
-            dashboard.kpi_info = data.kpi_info
 
         db.commit()
         db.refresh(dashboard)
@@ -1242,3 +1220,276 @@ async def read_data_service(data: ReadDataRequest, db: Session, token_payload: d
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
             detail=f"Unexpected error: {str(e)}",
         ) from e
+
+
+_KPI_FORMULA_LINE_RE = re.compile(r"^(Formula:\s*)(.+)$", re.MULTILINE)
+_KPI_TABLE_COL_RE = re.compile(r"\b[A-Za-z_][A-Za-z0-9_]*\.([A-Za-z_][A-Za-z0-9_]*)")
+_KPI_SQL_KEYWORDS: Set[str] = {
+    "SUM", "COUNT", "AVG", "MAX", "MIN", "DISTINCT", "CASE", "WHEN", "THEN",
+    "ELSE", "END", "FILTER", "WHERE", "IN", "AND", "OR", "NOT", "IS", "NULL",
+    "LIKE", "ILIKE", "BETWEEN", "CAST", "COALESCE", "NULLIF", "ROUND", "FLOOR",
+    "CEIL", "ABS", "POWER", "TRUE", "FALSE", "INTEGER", "TEXT", "NUMERIC",
+    "DECIMAL", "DATE", "TIMESTAMP", "OVER", "PARTITION", "BY", "ORDER", "AS",
+    "DISTINCT", "LEFT", "RIGHT", "INNER", "OUTER", "JOIN", "ON", "FROM",
+    "SELECT", "GROUP", "HAVING", "LIMIT", "OFFSET", "WITH",
+}
+
+
+def _collect_valid_kpi_columns(db_schema: Any) -> Set[str]:
+    """
+    Extract a lowercase set of every column name from a parsed db_schema dict.
+    Handles both dict columns ({"name": "...", "type": "..."}) and plain string columns.
+    Returns an empty set when db_schema is absent or malformed — callers treat
+    an empty set as "skip validation" so no metrics are wrongly stripped.
+    """
+    valid: Set[str] = set()
+    if not isinstance(db_schema, dict):
+        return valid
+    for table in db_schema.get("tables", []) or []:
+        if not isinstance(table, dict):
+            continue
+        for col in table.get("columns", []) or []:
+            if isinstance(col, dict):
+                name = (col.get("name") or "").strip()
+            elif isinstance(col, str):
+                name = col.strip()
+            else:
+                name = ""
+            if name:
+                valid.add(name.lower())
+    return valid
+
+
+def _sanitize_kpi_goals_formulas(kpi_goals: str, valid_cols: Set[str]) -> str:
+    """
+    Scan the kpi_goals string for ``Formula: <expr>`` lines.  For each formula,
+    extract every ``table.column`` reference (after stripping SQL string literals)
+    and verify that the column token exists in ``valid_cols``.
+
+    When a column reference is not found the formula line is replaced with a
+    safe hint that tells the downstream LLM to derive the metric from the real
+    schema instead of blindly trusting a possibly hallucinated column name.
+
+    Lines that have no column references (e.g. plain text goals) are untouched.
+    """
+    if not kpi_goals or not valid_cols:
+        return kpi_goals
+
+    def _formula_columns_valid(formula: str) -> bool:
+        # Strip SQL string literals so values like 'Proposal Rejected' are not
+        # mistaken for column names.
+        sanitized = re.sub(r"'[^']*'", " ", formula)
+        sanitized = re.sub(r'"[^"]*"', " ", sanitized)
+        for m in _KPI_TABLE_COL_RE.finditer(sanitized):
+            col = m.group(1).lower()
+            if col.upper() not in _KPI_SQL_KEYWORDS and col not in valid_cols:
+                return False
+        return True
+
+    def _replace_line(m: re.Match) -> str:
+        prefix, formula = m.group(1), m.group(2)
+        if not _formula_columns_valid(formula):
+            return (
+                f"{prefix}[Formula references columns not found in schema"
+                " — generate from schema]"
+            )
+        return m.group(0)
+
+    return _KPI_FORMULA_LINE_RE.sub(_replace_line, kpi_goals)
+
+
+async def generate_kpi_queries_service(
+    dashboard_id: UUID,
+    connection_id: str,
+    db_schema: Any,
+    db_type: str,
+    num_kpis: int,
+    force: bool,
+    db: Session,
+    token_payload: dict,
+) -> Dict[str, Any]:
+    """
+    Generate and persist KPI infographic queries for an Autopilot Dashboard.
+
+    On first call (or when force=True) this calls the LLM service to produce
+    aggregation SQL descriptors, saves them to dashboard.kpi_queries, and returns
+    them. On subsequent calls without force=True it returns the stored list.
+    """
+    dashboard = db.query(DashboardModel).filter(DashboardModel.id == dashboard_id).first()
+    if not dashboard:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Dashboard not found")
+
+    # Return cached result unless force-refresh is requested
+    if dashboard.kpi_queries and not force:
+        return {"kpi_queries": dashboard.kpi_queries, "generated": False}
+
+    # If db_schema or db_type are not provided, fetch them from the DatabaseConnectionModel
+    if not db_schema or not db_type:
+        connection_record = (
+            db.query(DatabaseConnectionModel)
+            .filter(DatabaseConnectionModel.id == UUID(str(connection_id)))
+            .first()
+        )
+        if not connection_record:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail=f"Database connection {connection_id} not found",
+            )
+        if not db_schema:
+            raw_schema = connection_record.db_schema
+            if raw_schema:
+                try:
+                    import json as _json
+                    db_schema = _json.loads(raw_schema) if isinstance(raw_schema, str) else raw_schema
+                except Exception:
+                    db_schema = raw_schema
+            else:
+                db_schema = {}
+        if not db_type:
+            db_type = connection_record.db_type or "postgres"
+
+    # Fix 4 — Validate every Formula: line in kpi_goals against the real schema
+    # before injecting into the LLM payload.  Any formula that references a column
+    # not present in db_schema is replaced with an explicit hint so the LLM derives
+    # the metric from the actual schema instead of propagating a hallucinated column.
+    kpi_goals_for_llm = dashboard.kpi_goals
+    if kpi_goals_for_llm:
+        valid_cols = _collect_valid_kpi_columns(
+            db_schema if isinstance(db_schema, dict) else {}
+        )
+        if valid_cols:
+            kpi_goals_for_llm = _sanitize_kpi_goals_formulas(kpi_goals_for_llm, valid_cols)
+
+    # Call LLM service to generate KPI descriptors
+    llm_payload: Dict[str, Any] = {
+        "db_schema": db_schema,
+        "db_type": db_type,
+        "connection_id": str(connection_id),
+        "kpi_goals": kpi_goals_for_llm,
+        "num_kpis": num_kpis,
+    }
+
+    try:
+        async with httpx.AsyncClient(timeout=120.0) as client:
+            response = await client.post(LLM_KPI_URL, json=llm_payload)
+            response.raise_for_status()
+            llm_data = response.json()
+    except httpx.RequestError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail=f"LLM service unreachable: {str(exc)}",
+        ) from exc
+    except httpx.HTTPStatusError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail=f"LLM service error: {exc.response.status_code} - {exc.response.text}",
+        ) from exc
+
+    kpi_queries: List[Dict[str, Any]] = llm_data.get("kpis", [])
+
+    # Persist to dashboard row
+    dashboard.kpi_queries = kpi_queries
+    try:
+        db.commit()
+        db.refresh(dashboard)
+    except SQLAlchemyError as db_err:
+        db.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"Failed to save KPI queries: {str(db_err)}",
+        ) from db_err
+
+    return {"kpi_queries": kpi_queries, "generated": True}
+
+async def regenerate_kpi_service(
+    dashboard_id: UUID,
+    connection_id: str,
+    label: str,
+    failed_query: str,
+    db: Session,
+    token_payload: dict,
+) -> Dict[str, Any]:
+    """
+    Regenerates a single KPI query after it failed or returned 0, and updates the dashboard.
+    """
+    dashboard = db.query(DashboardModel).filter(DashboardModel.id == dashboard_id).first()
+    if not dashboard:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Dashboard not found")
+
+    connection_record = (
+        db.query(DatabaseConnectionModel)
+        .filter(DatabaseConnectionModel.id == UUID(str(connection_id)))
+        .first()
+    )
+    if not connection_record:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Database connection {connection_id} not found",
+        )
+    
+    db_schema = connection_record.db_schema or {}
+    if isinstance(db_schema, str):
+        try:
+            import json as _json
+            db_schema = _json.loads(db_schema)
+        except Exception:
+            pass
+            
+    db_type = connection_record.db_type or "postgres"
+
+    llm_payload: Dict[str, Any] = {
+        "db_schema": db_schema,
+        "db_type": db_type,
+        "connection_id": str(connection_id),
+        "label": label,
+        "failed_query": failed_query,
+    }
+
+    try:
+        async with httpx.AsyncClient(timeout=120.0) as client:
+            response = await client.post(f"{LLM_KPI_URL}/regenerate", json=llm_payload)
+            response.raise_for_status()
+            new_kpi = response.json()
+    except httpx.RequestError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail=f"LLM service unreachable: {str(exc)}",
+        ) from exc
+    except httpx.HTTPStatusError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail=f"LLM service error: {exc.response.status_code} - {exc.response.text}",
+        ) from exc
+
+    # Update the dashboard's kpi_queries array
+    if dashboard.kpi_queries:
+        updated_kpis = []
+        # Create a new list to trigger SQLAlchemy JSON modification tracking, or use flag_modified
+        for k in dashboard.kpi_queries:
+            if k.get("label") == label:
+                # Merge old descriptor with new fields (query, format, subtitle)
+                updated_kpi = dict(k)
+                updated_kpi.update(new_kpi)
+                updated_kpis.append(updated_kpi)
+                # Keep a reference to return it
+                new_kpi_full = updated_kpi
+            else:
+                updated_kpis.append(k)
+        
+        dashboard.kpi_queries = updated_kpis
+        
+        try:
+            from sqlalchemy.orm.attributes import flag_modified
+            flag_modified(dashboard, "kpi_queries")
+            db.commit()
+            db.refresh(dashboard)
+        except SQLAlchemyError as db_err:
+            db.rollback()
+            raise HTTPException(
+                status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+                detail=f"Failed to save KPI query update: {str(db_err)}",
+            ) from db_err
+            
+        return {"success": True, "kpi": new_kpi_full}
+    
+    raise HTTPException(status_code=400, detail="Dashboard has no existing KPIs to update")

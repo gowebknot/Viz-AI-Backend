@@ -6,10 +6,10 @@ including validation rules and types.
 
 from datetime import datetime
 from enum import Enum
-from typing import Any, Dict, List, Optional, Union
+from typing import Any, Dict, List, Literal, Optional, Union
 from uuid import UUID
 
-from pydantic import BaseModel
+from pydantic import AliasChoices, BaseModel, ConfigDict, Field
 
 
 class DBConnectionRequest(BaseModel):
@@ -20,13 +20,21 @@ class DBConnectionRequest(BaseModel):
         connection_name: Name of the database connection
         connection_string: Optional connection string for the database
         domain: Optional domain of the database
-        db_type: Optional type of the database (e.g., PostgreSQL, MySQL)
+        db_type: Optional type of the database (e.g., PostgreSQL, MySQL, Salesforce)
         api_key: Optional API key for authentication
-        password: Optional password for authentication
+        password: Optional password for authentication (for SQL databases)
         host: Optional host address of the database
         db_name: Optional name of the database
         name: Optional alternative name for the connection
+        username: Optional username field for Oracle DB
         consent_given: Optional flag indicating if consent is given for the connection
+        session_id: Salesforce OAuth access_token (for Salesforce only)
+        instance_url: Salesforce instance URL e.g. https://na45.salesforce.com (for Salesforce only)
+        workspace_url: Databricks workspace URL (for Databricks only)
+        http_path: Databricks warehouse/cluster HTTP path (for Databricks only)
+        catalog_name: Databricks catalog name (for Databricks only)
+        schema_name: PostgreSQL/MySQL schema name (sets search_path); also used for Databricks schema
+        access_token: Databricks access token (for Databricks only)
     """
 
     connection_name: str
@@ -41,6 +49,18 @@ class DBConnectionRequest(BaseModel):
     name: Optional[str] = None
     username: Optional[str] = None  # Optional username field for Oracle DB
     consent_given: Optional[bool] = False
+    # Salesforce OAuth2 fields (session-based authentication only)
+    session_id: Optional[str] = None  # Salesforce OAuth access_token
+    instance_url: Optional[str] = None  # Salesforce instance URL (e.g., https://na45.salesforce.com)
+    # Databricks fields
+    workspace_url: Optional[str] = None
+    http_path: Optional[str] = None
+    catalog_name: Optional[str] = None
+    schema_name: Optional[str] = None
+    access_token: Optional[str] = None
+    # SSL / extra query-param fields (form-based connections)
+    use_ssl: Optional[bool] = None
+    additional_params: Optional[str] = None
 
 
 # class DBConnectionResponse(BaseModel):
@@ -56,6 +76,7 @@ class DBConnectionRequest(BaseModel):
 class DBConnectionResponse(BaseModel):
     taskId: str
     tablesCount: int
+    connectionId: Optional[str] = None
 
 
 class DBConnectionListResponse(BaseModel):
@@ -132,8 +153,8 @@ class ProjectRequest(BaseModel):
 
     name: str
     description: Optional[str] = None
-    kpi_info: Optional[str] = None
-    prod_desc: Optional[str] = None
+    primary_domain: str = Field(..., max_length=255)
+    additional_kpis: Optional[str] = Field(None, max_length=500)
     created_at: Optional[datetime] = None
 
     class Config:
@@ -155,8 +176,8 @@ class ProjectResponse(BaseModel):
     id: UUID
     name: str
     description: Optional[str] = None
-    kpi_info: Optional[str] = None
-    prod_desc: Optional[str] = None
+    primary_domain: str
+    additional_kpis: Optional[str] = None
     super_user_id: UUID
     created_at: datetime
 
@@ -350,13 +371,21 @@ class CreateDashboardRequest(BaseModel):
     Request model for creating a dashboard.
 
     Attributes:
-        title: Title of the dashboard
+        dashboard_name: Name of the dashboard
         description: Optional description of the dashboard
+        is_autopilot: Whether the dashboard was created via Autopilot mode
+        kpi_goals: Free-text KPI/metric goals provided by the user for Autopilot generation
     """
 
-    title: str
+    dashboard_name: str = Field(
+        ...,
+        validation_alias=AliasChoices("dashboard_name", "title"),
+    )
     description: Optional[str] = None
-    kpi_info: Optional[str] = None
+    is_autopilot: bool = False
+    kpi_goals: Optional[str] = None
+
+    model_config = ConfigDict(populate_by_name=True)
 
 
 class DashboardResponse(BaseModel):
@@ -369,14 +398,18 @@ class DashboardResponse(BaseModel):
         description: Optional description of the dashboard
         project_id: UUID of the project the dashboard belongs to
         created_by: UUID of the user who created the dashboard
+        is_autopilot: Whether the dashboard was created via Autopilot mode
+        kpi_goals: Free-text KPI/metric goals for Autopilot dashboards
     """
 
     id: UUID
     title: str
     description: Optional[str] = None
-    kpi_info: Optional[str] = None
     project_id: UUID
     created_by: UUID
+    is_autopilot: bool = False
+    kpi_goals: Optional[str] = None
+    kpi_queries: Optional[List[Any]] = None
 
 
 class CreateDashboardResponse(BaseModel):
@@ -592,16 +625,8 @@ class UpdateProjectRequest(BaseModel):
 
     name: Optional[str] = None
     description: Optional[str] = None
-    kpi_info: Optional[str] = None
-    prod_desc: Optional[str] = None
-
-
-class UpdateProjectKpiInfoRequest(BaseModel):
-    """
-    Request model for updating only the project KPI info.
-    """
-
-    kpi_info: Optional[str] = None
+    primary_domain: Optional[str] = Field(None, max_length=255)
+    additional_kpis: Optional[str] = Field(None, max_length=500)
 
 
 class UpdateDashboardRequest(BaseModel):
@@ -615,7 +640,47 @@ class UpdateDashboardRequest(BaseModel):
 
     title: Optional[str] = None
     description: Optional[str] = None
-    kpi_info: Optional[str] = None
+
+
+class GenerateKpiQueriesRequest(BaseModel):
+    """
+    Request model for generating KPI infographic queries for an Autopilot Dashboard.
+
+    Attributes:
+        connection_id: UUID of the database connection to generate KPIs for
+        db_schema: Database schema (string or dict)
+        db_type: Database type (postgres, mysql, databricks, etc.)
+        num_kpis: Number of KPI cards to generate (default 5)
+        force: If true, regenerate even if kpi_queries are already stored
+    """
+
+    connection_id: str
+    db_schema: Optional[Any] = None  # if omitted, fetched from DatabaseConnectionModel
+    db_type: Optional[str] = None  # if omitted, fetched from DatabaseConnectionModel
+    num_kpis: int = 5
+    force: bool = False
+
+
+class GenerateKpiQueriesResponse(BaseModel):
+    """
+    Response model for KPI query generation.
+
+    Attributes:
+        kpi_queries: List of KPI descriptor objects
+        generated: Whether queries were newly generated (True) or returned from cache (False)
+    """
+
+    kpi_queries: List[Any]
+    generated: bool
+
+
+class RegenerateKpiRequest(BaseModel):
+    """
+    Request model for regenerating a single KPI query.
+    """
+    connection_id: str
+    label: str
+    failed_query: str
 
 
 class UpdateRoleRequest(BaseModel):
@@ -809,11 +874,18 @@ class QueryExecutionRequest(BaseModel):
         query: SQL query string to execute
         from_date: Optional start date for filtering (YYYY-MM-DD format)
         to_date: Optional end date for filtering (YYYY-MM-DD format)
+        response_format: "legacy" returns {label, value} pairs (first two columns only).
+            "tabular" returns full row dicts with all columns (JSON-safe values).
+        x_axis: Optional hint for category/dimension column name (metadata + chart UIs)
+        y_axis: Optional hint for primary measure column name
     """
 
     query: str
     from_date: Optional[str] = None
     to_date: Optional[str] = None
+    response_format: Literal["legacy", "tabular"] = "legacy"
+    x_axis: Optional[str] = None
+    y_axis: Optional[str] = None
 
 
 class Nl2SQLChatRequest(BaseModel):
@@ -827,6 +899,73 @@ class Nl2SQLChatRequest(BaseModel):
 
     nl_query: str
     api_key: Optional[str]
+
+
+class OntologyNode(BaseModel):
+    id: str
+    label: str
+    type: str
+    meta: Optional[Dict[str, Any]] = None
+
+
+class OntologyEdge(BaseModel):
+    id: str
+    source: str
+    target: str
+    label: str
+    type: str
+    meta: Optional[Dict[str, Any]] = None
+
+
+class OntologyGraphPayload(BaseModel):
+    nodes: List[OntologyNode]
+    edges: List[OntologyEdge]
+    stats: Dict[str, int]
+
+
+class OntologyQuestion(BaseModel):
+    question_id: str
+    target_term: str
+    question: str
+    reason: str
+    answer_type: Literal["single_select", "multi_select", "text"]
+    options: List[str] = Field(default_factory=list)
+    priority: int = 100
+
+
+class StartOntologyEnrichmentResponse(BaseModel):
+    session_id: str
+    ontology_version_id: str
+    initial_message: str
+
+
+class OntologyAnswerItem(BaseModel):
+    question_id: str
+    answer: Union[str, List[str]]
+
+
+class SubmitOntologyAnswersRequest(BaseModel):
+    answers: List[OntologyAnswerItem]
+
+
+class EnrichmentChatRequest(BaseModel):
+    message: str
+
+
+class EnrichmentChatResponse(BaseModel):
+    session_id: str
+    assistant_message: str
+    extracted_updates: Dict[str, Any] = Field(default_factory=dict)
+    chat_history: List[Dict[str, str]] = Field(default_factory=list)
+
+
+class OntologyVersionResponse(BaseModel):
+    ontology_version_id: str
+    version_label: str
+    status: str
+    is_base: bool
+    graph: OntologyGraphPayload
+    ontology: Dict[str, Any]
 
 
 class AccessStatus(str, Enum):
@@ -977,7 +1116,7 @@ class TrinoQueryRequest(BaseModel):
     role: str
     domain: str
     api_key: Optional[str] = None
-    model_name: str = "gemini-2.5-flash"
+    model_name: str = "gpt-5.4-mini"
     min_date: Optional[Union[datetime, str]] = None
     max_date: Optional[Union[datetime, str]] = None
 
@@ -1125,11 +1264,13 @@ class KeyMetricAnalysis(BaseModel):
         kpi_name: Name of the KPI
         value_interpretation: Interpretation of the metric value
         business_impact: Business impact description
+        trend: Explicit trend label for the metric
     """
 
     kpi_name: str
     value_interpretation: str
     business_impact: str
+    trend: Optional[str] = None
     reasoning: Optional[str] = None
 
 
@@ -1456,3 +1597,304 @@ class DeleteAccountResponse(BaseModel):
     """
     
     message: str
+
+
+class SaveHomeInsightRequest(BaseModel):
+    """
+    Request model for saving an insight to the home page.
+    
+    Attributes:
+        project_id: ID of the project
+        title: Title of the insight
+        description: Detailed description of the insight
+        insight_type: Type of insight - "positive", "negative", or "opportunity"
+        category: Category of the insight
+        impact: Impact level - "High", "Medium", or "Low"
+        source: Source of the insight (database name or "Project-wide")
+    """
+    
+    project_id: UUID
+    title: str
+    description: str
+    insight_type: str  # "positive", "negative", "opportunity"
+    category: str
+    impact: str  # "High", "Medium", "Low"
+    source: Optional[str] = None
+
+
+class HomeInsightResponse(BaseModel):
+    """
+    Response model for a home insight.
+    
+    Attributes:
+        id: Unique identifier of the insight
+        user_id: ID of the user who saved the insight
+        project_id: ID of the associated project
+        title: Title of the insight
+        description: Detailed description
+        insight_type: Type of insight
+        category: Category
+        impact: Impact level
+        source: Source of the insight
+        created_at: Timestamp when the insight was saved
+    """
+    
+    id: str
+    user_id: str
+    project_id: str
+    title: str
+    description: str
+    insight_type: str
+    category: str
+    impact: str
+    source: Optional[str] = None
+    created_at: str
+
+    class Config:
+        from_attributes = True
+
+
+class GetHomeInsightsResponse(BaseModel):
+    """
+    Response model for fetching home insights.
+    
+    Attributes:
+        message: Status message
+        insights: List of home insights
+        total_count: Total number of insights
+    """
+    
+    message: str
+    insights: List[HomeInsightResponse]
+    total_count: int
+
+
+class SaveHomeInsightResponse(BaseModel):
+    """
+    Response model for saving a home insight.
+    
+    Attributes:
+        message: Status message
+        insight: The saved insight
+    """
+    
+    message: str
+    insight: HomeInsightResponse
+
+
+# ============================================================================
+# SHARE TOKEN / EMBED SCHEMAS
+# ============================================================================
+
+class CreateShareTokenRequest(BaseModel):
+    """
+    Request model for creating a share token for dashboard embedding.
+
+    Attributes:
+        expires_in_days: Optional expiry duration in days (None = no expiry)
+    """
+
+    expires_in_days: Optional[int] = None  # None = no expiry, 7, 30, 90
+
+
+class ShareTokenDetail(BaseModel):
+    """
+    Detail model for a share token.
+
+    Attributes:
+        token_id: UUID of the share token
+        dashboard_id: UUID of the dashboard
+        embed_url: Full embed URL for the dashboard
+        iframe_snippet: Ready-to-paste HTML iframe snippet
+        is_active: Whether the token is currently active
+        created_at: Creation timestamp
+        expires_at: Optional expiry timestamp
+        access_count: Number of times the embed has been accessed
+    """
+
+    token_id: UUID
+    dashboard_id: UUID
+    embed_url: str
+    iframe_snippet: str
+    is_active: bool
+    created_at: datetime
+    expires_at: Optional[datetime] = None
+    access_count: int = 0
+
+
+class CreateShareTokenResponse(BaseModel):
+    """
+    Response model for creating a share token.
+
+    Attributes:
+        message: Status message
+        token: Share token details
+    """
+
+    message: str
+    token: ShareTokenDetail
+
+
+class RevokeShareTokenResponse(BaseModel):
+    """
+    Response model for revoking a share token.
+
+    Attributes:
+        message: Status message
+        dashboard_id: UUID of the dashboard whose token was revoked
+    """
+
+    message: str
+    dashboard_id: UUID
+
+
+# ============================================================================
+# APP REGISTRATION SCHEMAS
+# ============================================================================
+
+class CreateAppRequest(BaseModel):
+    """
+    Request model for creating an app registration.
+
+    Attributes:
+        company_name: Name of the company
+        domain_url: Domain URL (bare hostname, e.g. 'fedex.com')
+    """
+
+    company_name: str
+    domain_url: str
+
+
+class AppResponse(BaseModel):
+    """
+    Response model for an app.
+
+    Attributes:
+        app_id: UUID of the app
+        company_name: Company name
+        domain_url: Normalized bare hostname
+        is_active: Whether the app is active
+        created_at: Creation timestamp
+    """
+
+    app_id: UUID
+    company_name: str
+    domain_url: str
+    is_active: bool
+    created_at: datetime
+
+
+class CreateAppResponse(BaseModel):
+    """
+    Response model for creating an app.
+
+    Attributes:
+        message: Status message
+        app: Created app details
+    """
+
+    message: str
+    app: AppResponse
+
+
+class ListAppsResponse(BaseModel):
+    """
+    Response model for listing apps.
+
+    Attributes:
+        message: Status message
+        apps: List of app details
+    """
+
+    message: str
+    apps: List[AppResponse]
+
+
+class DeleteAppResponse(BaseModel):
+    """
+    Response model for soft-deleting an app.
+
+    Attributes:
+        message: Status message
+        app_id: UUID of the deleted app
+    """
+
+    message: str
+    app_id: UUID
+
+
+# ============================================================================
+# DASHBOARD ALLOWED DOMAINS SCHEMAS
+# ============================================================================
+
+class SetAllowedDomainsRequest(BaseModel):
+    """
+    Request model for attaching allowed app domains to a dashboard.
+
+    Attributes:
+        app_ids: List of app UUIDs to attach
+    """
+
+    app_ids: List[UUID]
+
+
+class AllowedDomainDetail(BaseModel):
+    """
+    Detail model for an allowed domain on a dashboard.
+
+    Attributes:
+        app_id: UUID of the app
+        company_name: Company name
+        domain_url: Bare hostname
+        added_at: When the domain was added
+    """
+
+    app_id: UUID
+    company_name: str
+    domain_url: str
+    added_at: datetime
+
+
+class ListAllowedDomainsResponse(BaseModel):
+    """
+    Response model for listing allowed domains on a dashboard.
+
+    Attributes:
+        message: Status message
+        dashboard_id: UUID of the dashboard
+        allowed_domains: List of allowed domain details
+    """
+
+    message: str
+    dashboard_id: UUID
+    allowed_domains: List[AllowedDomainDetail]
+
+
+class SetAllowedDomainsResponse(BaseModel):
+    """
+    Response model for setting allowed domains on a dashboard.
+
+    Attributes:
+        message: Status message
+        dashboard_id: UUID of the dashboard
+        allowed_domains: List of attached domain details
+    """
+
+    message: str
+    dashboard_id: UUID
+    allowed_domains: List[AllowedDomainDetail]
+
+
+class RemoveAllowedDomainResponse(BaseModel):
+    """
+    Response model for removing an allowed domain from a dashboard.
+
+    Attributes:
+        message: Status message
+        dashboard_id: UUID of the dashboard
+        app_id: UUID of the removed app
+    """
+
+    message: str
+    dashboard_id: UUID
+    app_id: UUID

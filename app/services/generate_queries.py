@@ -10,7 +10,9 @@ into a specific format.
 """
 
 import json
-from typing import Any
+from datetime import date, datetime
+from decimal import Decimal
+from typing import Any, Dict, List, Optional
 from uuid import UUID
 
 import httpx
@@ -25,6 +27,9 @@ from app.utils.constants import LLM_SERVICE_URL, LLM_SPREADSHEET_URL
 from app.utils.crypt import decrypt_string
 from app.utils.sample_data import get_sample_data
 from app.utils.token_parser import get_current_user
+import logging
+
+logger = logging.getLogger(__name__)
 
 # LLM_SERVICE_URL = "http://localhost:8001/queries/"
 
@@ -45,6 +50,21 @@ from app.utils.token_parser import get_current_user
 from app.utils.crypt import decrypt_string
 from app.utils.constants import LLM_SERVICE_URL, LLM_SPREADSHEET_URL
 from app.utils.sample_data import get_sample_data
+
+# Salesforce support is optional - only import if available
+try:
+    from app.services.soql_executor import execute_salesforce_query, replace_soql_date_placeholders
+    from app.services.salesforce_client import salesforce_client_manager
+    SALESFORCE_AVAILABLE = True
+except ImportError:
+    execute_salesforce_query = None
+    replace_soql_date_placeholders = None
+    salesforce_client_manager = None
+    SALESFORCE_AVAILABLE = False
+
+
+from app.services.query_executor import ConnectorSqlFailed, is_connector_row
+from app.services.query_executor import run_sync as run_connector_query
 
 
 # celery -A app.utils.tasks.celery_app worker --loglevel=info
@@ -81,7 +101,15 @@ async def generate_and_store_charts(
             detail="No database connection found for this project or db connection not found",
         )
 
-    decrypt_conn_string = decrypt_string(db_conn.db_connection_string)
+    # A connector row has no connection string, and its rows stay with the client: the LLM gets
+    # the schema only (plan section 10, question 3).
+    is_connector = is_connector_row(db_conn)
+    if is_connector and not db_conn.db_schema:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="The connector has not sent its database structure yet.",
+        )
+    decrypt_conn_string = None if is_connector else decrypt_string(db_conn.db_connection_string)
 
     user_id_str = token_payload.get("sub")
     if not user_id_str:
@@ -97,11 +125,10 @@ async def generate_and_store_charts(
             detail="Invalid UUID format in token",
         )
     sample_data = None
-    if db_conn.consent_given:
+    if db_conn.consent_given and not is_connector:
         sample_data = get_sample_data(decrypt_conn_string)
     db_schema = json.loads(db_conn.db_schema)
-    print(db_conn)
-    print(db_conn.db_type)
+    logger.debug(f"Processing database connection: {db_conn.connection_name}, type: {db_conn.db_type}")
     llm_payload = {
         "db_schema": db_conn.db_schema,
         "db_type": db_conn.db_type,
@@ -119,7 +146,7 @@ async def generate_and_store_charts(
     else:
         llm_response = await post_to_llm(LLM_SERVICE_URL, llm_payload)
         queries = llm_response.get("queries", [])
-    print(queries)
+    logger.debug(f"Generated {len(queries)} queries from LLM")
 
     chart_models = []
     for q in queries:
@@ -150,83 +177,39 @@ async def generate_and_store_charts(
 
 def replace_dates_in_query(query: str, from_date: str = None, to_date: str = None) -> str:
     """
-    Replaces date literals and bind parameters in a SQL query with provided from_date and to_date values.
-    If dates are not provided, keeps the original dates in the query.
-    
-    Args:
-        query: The original SQL query
-        from_date: Start date in YYYY-MM-DD format to replace the first date found
-        to_date: End date in YYYY-MM-DD format to replace the second date found
-    
-    Returns:
-        Modified SQL query with dates replaced if provided, otherwise original query
+    Injects request dates only where the query explicitly asks for them.
+
+    Replaces:
+    - :from_date / :to_date bind-style tokens
+    - [MIN_DATE] / [MAX_DATE] placeholders (paired with UI/dashboard date range)
+
+    Does not scan or rewrite arbitrary date literals in the SQL — those stay exactly
+    as the LLM (or stored chart) authored them, so validation and execution match.
     """
     import re
-    
-    # First, handle SQLAlchemy bind parameters (:from_date, :to_date)
-    if from_date:
-        # Replace :from_date bind parameter with actual date value
-        # Handle both :from_date and :from_date in TO_DATE functions
-        query = re.sub(
-            r':from_date',
-            f"'{from_date}'",
-            query,
-            flags=re.IGNORECASE
-        )
-    
-    if to_date:
-        # Replace :to_date bind parameter with actual date value
-        query = re.sub(
-            r':to_date',
-            f"'{to_date}'",
-            query,
-            flags=re.IGNORECASE
-        )
-    
-    # If no dates provided, return query (bind parameters will remain, but that's handled by error)
+
     if not from_date and not to_date:
         return query
-    
-    # Then handle date literals in SQL (handles both single and double quotes)
-    # Matches dates in format: 'YYYY-MM-DD' or "YYYY-MM-DD"
-    date_pattern = r"(['\"])(\d{4}-\d{2}-\d{2})\1"
-    
-    # Find all date matches in the query
-    matches = list(re.finditer(date_pattern, query))
-    
-    if not matches:
-        # No date literals found in query, return as is (bind params already handled)
-        return query
-    
-    # Build list of replacements (position, new_value, quote_char)
-    # Replace from the end to preserve correct positions
-    replacements = []
-    
-    if len(matches) >= 2:
-        # Two or more dates found: first with from_date, second with to_date
-        if to_date:
-            last_match = matches[-1]
-            replacements.append((last_match.start(), last_match.end(), 
-                               f"{last_match.group(1)}{to_date}{last_match.group(1)}"))
-        if from_date:
-            first_match = matches[0]
-            replacements.append((first_match.start(), first_match.end(),
-                               f"{first_match.group(1)}{from_date}{first_match.group(1)}"))
-    elif len(matches) == 1:
-        # Only one date found
-        match = matches[0]
-        quote_char = match.group(1)
-        if from_date:
-            replacements.append((match.start(), match.end(), f"{quote_char}{from_date}{quote_char}"))
-        elif to_date:
-            replacements.append((match.start(), match.end(), f"{quote_char}{to_date}{quote_char}"))
-    
-    # Apply replacements from right to left (end to beginning) to preserve positions
-    modified_query = query
-    for start, end, replacement in sorted(replacements, reverse=True):
-        modified_query = modified_query[:start] + replacement + modified_query[end:]
-    
-    return modified_query
+
+    if from_date:
+        query = re.sub(
+            r":from_date",
+            f"'{from_date}'",
+            query,
+            flags=re.IGNORECASE,
+        )
+        query = query.replace("[MIN_DATE]", f"'{from_date}'")
+
+    if to_date:
+        query = re.sub(
+            r":to_date",
+            f"'{to_date}'",
+            query,
+            flags=re.IGNORECASE,
+        )
+        query = query.replace("[MAX_DATE]", f"'{to_date}'")
+
+    return query
 
 
 def add_date_filter_to_query(query: str, from_date: str = None, to_date: str = None) -> str:
@@ -310,6 +293,26 @@ def add_date_filter_to_query(query: str, from_date: str = None, to_date: str = N
     return query
 
 
+def _json_safe_value(value: Any) -> Any:
+    """Convert DB driver values to JSON-serializable primitives."""
+    if value is None:
+        return None
+    if isinstance(value, (datetime, date)):
+        return value.isoformat()
+    if isinstance(value, Decimal):
+        return float(value)
+    if isinstance(value, bytes):
+        try:
+            return value.decode("utf-8")
+        except Exception:
+            return str(value)
+    return value
+
+
+def _json_safe_row(row: Dict[str, Any]) -> Dict[str, Any]:
+    return {k: _json_safe_value(v) for k, v in row.items()}
+
+
 def execute_external_query(
     db: Session,
     datasource_connection_id: UUID,
@@ -317,6 +320,9 @@ def execute_external_query(
     token_payload: dict,
     from_date: str = None,
     to_date: str = None,
+    response_format: str = "legacy",
+    x_axis: Optional[str] = None,
+    y_axis: Optional[str] = None,
 ):
     """
     Executes a SQL query on the external database.
@@ -369,49 +375,169 @@ def execute_external_query(
     # Replace dates in query if provided, otherwise use default dates in query
     query = replace_dates_in_query(query_input, from_date, to_date)
 
-    datasource_connection_id = (
+    db_connection = (
         db.query(DatabaseConnectionModel).filter_by(id=datasource_connection_id).first()
     )
-    if not datasource_connection_id:
+    if not db_connection:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
-            detail="Datasource Connection ID dosent Exist",
+            detail="Datasource Connection ID doesn't exist",
         )
 
-    decrypt_conn_string = decrypt_string(datasource_connection_id.db_connection_string)
-    # print(decyrpt_conn_string)
-    engine = create_engine(decrypt_conn_string)
+    if is_connector_row(db_connection):
+        return execute_via_connector(db_connection, query, response_format, x_axis, y_axis)
+
+    decrypt_conn_string = decrypt_string(db_connection.db_connection_string)
+
+    # Handle Salesforce queries separately
+    if db_connection.db_type == "salesforce":
+        if not SALESFORCE_AVAILABLE:
+            return {"error": "Salesforce integration is not available. Please install simple-salesforce."}
+
+        try:
+            # For Salesforce, use SOQL date placeholder replacement
+            soql_query = replace_soql_date_placeholders(query, from_date, to_date)
+            logger.debug(f"Executing SOQL query: {soql_query[:200]}..." if len(soql_query) > 200 else f"Executing SOQL: {soql_query}")
+
+            # Get decrypted OAuth2 credentials
+            # For Salesforce OAuth2: db_password = session_id (encrypted), db_host_link = instance_url
+            decrypted_session_id = decrypt_string(db_connection.db_password) if db_connection.db_password else ""
+
+            # Execute Salesforce query using OAuth2
+            result = execute_salesforce_query(
+                connection_id=db_connection.id,
+                session_id=decrypted_session_id,
+                instance_url=db_connection.db_host_link,
+                query=soql_query,
+                from_date=from_date,
+                to_date=to_date,
+            )
+
+            if "error" in result:
+                logger.error(f"SOQL execution failed: {result['error']}")
+            else:
+                logger.debug(f"SOQL executed successfully, returned {len(result.get('result', []))} rows")
+
+            return result
+
+        except Exception as e:
+            logger.error(f"Salesforce query execution failed: {str(e)}", exc_info=True)
+            return {"error": str(e)}
+
+    # Standard SQL database execution
+    # Use external engine manager for connection pooling
+    from app.core.db import external_engine_manager
+    engine = external_engine_manager.get_engine(
+        connection_id=db_connection.id,
+        connection_string=decrypt_conn_string,
+        db_type=db_connection.db_type
+    )
     SessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=engine)
     session = SessionLocal()
     try:
-        print(query)
+        logger.debug(f"Executing query: {query[:200]}..." if len(query) > 200 else f"Executing query: {query}")
         result = session.execute(text(query))
         data = result.fetchall()
-        print(data)
-        response = [dict(row._mapping) for row in data]
-        transformed_data = transform_data_dynamic(response)
-        print(transformed_data)
+        raw_rows: List[Dict[str, Any]] = [dict(row._mapping) for row in data]
+
+        if response_format == "tabular":
+            tabular_result = [_json_safe_row(r) for r in raw_rows]
+            meta_x = x_axis
+            meta_y = y_axis
+            if tabular_result and (meta_x is None or meta_y is None):
+                keys = list(tabular_result[0].keys())
+                if meta_x is None and keys:
+                    meta_x = keys[0]
+                if meta_y is None and len(keys) > 1:
+                    # Prefer first numeric column after x for primary measure
+                    for k in keys[1:]:
+                        v = tabular_result[0].get(k)
+                        if isinstance(v, (int, float)) and not isinstance(v, bool):
+                            meta_y = k
+                            break
+                    if meta_y is None:
+                        meta_y = keys[1]
+            response = {
+                "result": tabular_result,
+                "x_axis": meta_x,
+                "y_axis": meta_y,
+            }
+            logger.debug(
+                f"Query executed successfully (tabular), returned {len(response['result'])} rows"
+            )
+            return response
+
+        transformed_data = transform_data_dynamic(raw_rows)
         response = {
             "result": transformed_data["data"],
             "x_axis": transformed_data["x_axis"],
             "y_axis": transformed_data["y_axis"],
-            # "id": str(generated_query.id),
-            # "chartType": generated_query.chart_type,
-            # "report": generated_query.report
         }
-        print(response)
+        logger.debug(f"Query executed successfully, returned {len(response['result'])} rows")
         return response
     except (sqlalchemy.exc.SQLAlchemyError, ValueError) as e:
+        logger.error(f"Query execution failed for connection {db_connection.id}: {str(e)}", exc_info=True)
         return {"error": str(e)}
     finally:
         session.close()
-        engine.dispose()
+        # Engine is managed by external_engine_manager, no dispose() needed
+
+
+def execute_via_connector(
+    db_connection,
+    query: str,
+    response_format: str,
+    x_axis: Optional[str],
+    y_axis: Optional[str],
+) -> Dict[str, Any]:
+    """execute_external_query for a connector datasource: same response shapes as the direct path,
+    plus "truncated": True when the result hit the connector's row or size limit."""
+    try:
+        outcome = run_connector_query(db_connection, query)
+    except ConnectorSqlFailed as e:
+        logger.warning("Connector query failed for connection %s", db_connection.id)
+        return {"error": str(e)}
+
+    raw_rows = outcome.as_dicts()
+    if response_format == "tabular":
+        tabular_result = [_json_safe_row(r) for r in raw_rows]
+        meta_x = x_axis
+        meta_y = y_axis
+        if tabular_result and (meta_x is None or meta_y is None):
+            keys = list(tabular_result[0].keys())
+            if meta_x is None and keys:
+                meta_x = keys[0]
+            if meta_y is None and len(keys) > 1:
+                # Prefer first numeric column after x for primary measure
+                for k in keys[1:]:
+                    v = tabular_result[0].get(k)
+                    if isinstance(v, (int, float)) and not isinstance(v, bool):
+                        meta_y = k
+                        break
+                if meta_y is None:
+                    meta_y = keys[1]
+        response = {"result": tabular_result, "x_axis": meta_x, "y_axis": meta_y}
+    else:
+        try:
+            transformed_data = transform_data_dynamic(raw_rows)
+        except ValueError as e:
+            return {"error": str(e)}
+        response = {
+            "result": transformed_data["data"],
+            "x_axis": transformed_data["x_axis"],
+            "y_axis": transformed_data["y_axis"],
+        }
+    if outcome.truncated:
+        response["truncated"] = True
+    return response
 
 
 def transform_data_dynamic(data):
     """
     Transforms an array of dictionaries into the required format by dynamically detecting fields.
     Also returns the detected x-axis and y-axis labels.
+    
+    Handles single-column queries by using index as label.
 
     :param data: List of dictionaries with unknown key names
     :return: Dictionary containing transformed data and axis labels
@@ -421,9 +547,23 @@ def transform_data_dynamic(data):
 
     keys = list(data[0].keys())
 
+    # Handle single-column queries (e.g., COUNT(*), SUM(amount))
+    if len(keys) == 1:
+        # Use index as label and the single column as value
+        y_axis = keys[0]
+        transformed_data = [
+            {"label": str(idx + 1), "value": item[y_axis]} for idx, item in enumerate(data)
+        ]
+        return {
+            "data": transformed_data, 
+            "x_axis": "Index",  # Default label for single-column queries
+            "y_axis": y_axis
+        }
+    
+    # Handle multi-column queries (standard case)
     if len(keys) < 2:
         raise ValueError(
-            "Data must contain at least two fields (one for label and one for value)."
+            "Data must contain at least one field. Empty result set."
         )
 
     x_axis = keys[0]  # First key for x-axis

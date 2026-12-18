@@ -30,10 +30,10 @@ Classes:
 from datetime import datetime
 from uuid import uuid4
 
-from sqlalchemy import Boolean, Column, DateTime, Double
+from sqlalchemy import Boolean, Column, DateTime, Double, Index, Integer, Integer, Numeric, Date, BigInteger
 from sqlalchemy import Enum as SqlEnum
 from sqlalchemy import ForeignKey, String, Text, func
-from sqlalchemy.dialects.postgresql import UUID
+from sqlalchemy.dialects.postgresql import ARRAY, UUID, JSONB
 from sqlalchemy.orm import relationship
 
 from app.core.base import Base
@@ -100,6 +100,9 @@ class UserModel(Base):
         "BusinessInsightModel", back_populates="user", cascade="all, delete-orphan"
     )
 
+    home_insights = relationship(
+        "HomeInsightModel", back_populates="user", cascade="all, delete-orphan"
+    )
 
 class RolePermissionModel(Base):
     """
@@ -202,9 +205,8 @@ class ProjectModel(Base):
     name = Column(String, nullable=False)
     super_user_id = Column(UUID(as_uuid=True), ForeignKey("user.id"))
     description = Column(Text)
-    kpi_info = Column(String, nullable=True)
-    prod_desc = Column(String, nullable=True)
-    summarised_desc=Column(String, nullable=True)
+    primary_domain = Column(String(255), nullable=False)
+    additional_kpis = Column(String(500), nullable=True)
     created_at = Column(DateTime, nullable=False, server_default=func.now())
 
 
@@ -234,7 +236,9 @@ class ProjectModel(Base):
     business_insights = relationship(
         "BusinessInsightModel", back_populates="project", cascade="all, delete-orphan"
     )
-
+    home_insights = relationship(
+            "HomeInsightModel", back_populates="project", cascade="all, delete-orphan"
+        )
 
 class RoleModel(Base):
     """
@@ -270,7 +274,11 @@ class UserProjectRoleModel(Base):
     __tablename__ = "user_project_role"
 
     user_id = Column(UUID(as_uuid=True), ForeignKey("user.id"), primary_key=True)
-    project_id = Column(UUID(as_uuid=True), ForeignKey("project.id"), primary_key=True)
+    project_id = Column(
+        UUID(as_uuid=True),
+        ForeignKey("project.id", ondelete="CASCADE"),
+        primary_key=True,
+    )
     role_id = Column(UUID(as_uuid=True), ForeignKey("role.id"), primary_key=True)
     is_owner = Column(Boolean, nullable=True, default=False)
 
@@ -304,8 +312,10 @@ class DashboardModel(Base):
     title = Column(String, nullable=False)
     project_id = Column(UUID(as_uuid=True), ForeignKey("project.id"), nullable=False)
     description = Column(Text)
-    kpi_info = Column(String, nullable=True)
     created_by = Column(UUID(as_uuid=True), ForeignKey("user.id"), nullable=False)
+    is_autopilot = Column(Boolean, nullable=False, default=False)
+    kpi_goals = Column(Text, nullable=True)
+    kpi_queries = Column(JSONB, nullable=True)
     user = relationship("UserModel", back_populates="dashboards")
     project = relationship("ProjectModel", back_populates="dashboards")
     users = relationship(
@@ -382,8 +392,10 @@ class DatabaseConnectionModel(Base):
 
     id = Column(UUID(as_uuid=True), primary_key=True, default=uuid4)
     connection_name = Column(String, nullable=False)
-    db_connection_string = Column(Text, nullable=False)
+    # NULL for connector datasources: VizAI never holds the client's database login there.
+    db_connection_string = Column(Text, nullable=True)
     db_schema = Column(String, nullable=True)
+    ds_graph_json = Column(Text, nullable=True)
     db_username = Column(String, nullable=True)
     db_password = Column(String, nullable=True)
     db_host_link = Column(String, nullable=True)
@@ -393,6 +405,16 @@ class DatabaseConnectionModel(Base):
     consent_given = Column(Boolean, nullable=True, default=False)
     status = Column(Boolean, nullable=True,default=False)
     last_checked = Column(DateTime, nullable=True)
+    # "direct": VizAI opens the database itself (the connection string above).
+    # "connector": a connector agent in the client's network runs the queries (see
+    # app/connector_integration). db_type stays the real dialect in both modes.
+    connection_mode = Column(String(16), nullable=False, default="direct", server_default="direct")
+    connector_id = Column(
+        UUID(as_uuid=True),
+        ForeignKey("external_connector.id", ondelete="SET NULL"),
+        nullable=True,
+        index=True,
+    )
 
     project = relationship("ProjectModel", back_populates="database_connections")
 
@@ -432,6 +454,34 @@ class DatabaseConnectionModel(Base):
             f"<DatabaseConnectionModel(id={self.id}, connection_name={self.connection_name}, "
             f"db_type={self.db_type})>"
         )
+
+
+class ExternalConnectorModel(Base):
+    """
+    A connector agent that runs in a client's network and dials out to the gateway.
+
+    VizAI keeps only a SHA-256 hash of the connector's token (shown once at creation) and
+    never any database credentials. status: "offline" | "online" | "revoked".
+    """
+
+    __tablename__ = "external_connector"
+
+    id = Column(UUID(as_uuid=True), primary_key=True, default=uuid4)
+    project_id = Column(UUID(as_uuid=True), ForeignKey("project.id", ondelete="CASCADE"), nullable=False, index=True)
+    name = Column(String, nullable=False)
+    token_hash = Column(String(64), nullable=False)
+    status = Column(String(16), nullable=False, default="offline", server_default="offline")
+    dialect = Column(String, nullable=True)
+    agent_version = Column(String, nullable=True)
+    protocol_version = Column(String, nullable=True)
+    schema_hash = Column(String, nullable=True)
+    last_seen_at = Column(DateTime, nullable=True)
+    created_by = Column(UUID(as_uuid=True), ForeignKey("user.id", ondelete="SET NULL"), nullable=True)
+    created_at = Column(DateTime, nullable=False, server_default=func.now())
+    revoked_at = Column(DateTime, nullable=True)
+
+    def __repr__(self):
+        return f"<ExternalConnectorModel(id={self.id}, name={self.name}, status={self.status})>"
 
 
 class ConnectionTableNameModel(Base):
@@ -608,3 +658,274 @@ class ResponseTimeModel(Base):
     request_count = Column(Double, default=1)
     created_at = Column(DateTime, default=datetime.utcnow)
     updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
+
+
+class HomeInsightModel(Base):
+    """
+    Stores saved insights that are pinned to the home page.
+    """
+
+    __tablename__ = "home_insights"
+
+    id = Column(UUID(as_uuid=True), primary_key=True, default=uuid4)
+    user_id = Column(
+        UUID(as_uuid=True), ForeignKey("user.id", ondelete="CASCADE"), nullable=False
+    )
+    project_id = Column(
+        UUID(as_uuid=True), ForeignKey("project.id", ondelete="CASCADE"), nullable=False
+    )
+    title = Column(String, nullable=False)
+    description = Column(Text, nullable=False)
+    insight_type = Column(String, nullable=False)  # "positive", "negative", "opportunity"
+    category = Column(String, nullable=False)
+    impact = Column(String, nullable=False)  # "High", "Medium", "Low"
+    source = Column(String, nullable=True)  # Database name or "Project-wide"
+    created_at = Column(DateTime(timezone=True), nullable=False, server_default=func.now())
+
+    user = relationship("UserModel", back_populates="home_insights")
+    project = relationship("ProjectModel", back_populates="home_insights")
+
+
+class ShareTokenModel(Base):
+    """
+    Stores share tokens for embedding dashboards in external sites.
+    Each token grants unauthenticated, read-only access to a specific dashboard
+    when accessed via the embed route.
+    """
+
+    __tablename__ = "share_tokens"
+
+    token_id = Column(UUID(as_uuid=True), primary_key=True, default=uuid4)
+    dashboard_id = Column(
+        UUID(as_uuid=True),
+        ForeignKey("dashboard.id", ondelete="CASCADE"),
+        nullable=False,
+    )
+    created_by = Column(
+        UUID(as_uuid=True), ForeignKey("user.id"), nullable=False
+    )
+    hmac_signature = Column(Text, nullable=False)
+    is_active = Column(Boolean, nullable=False, default=True)
+    created_at = Column(
+        DateTime(timezone=True), nullable=False, server_default=func.now()
+    )
+    expires_at = Column(DateTime(timezone=True), nullable=True)
+    last_accessed = Column(DateTime(timezone=True), nullable=True)
+    access_count = Column(Integer, nullable=False, default=0)
+    allowed_domains_snapshot = Column(ARRAY(Text), nullable=True)
+
+    __table_args__ = (
+        Index("idx_share_tokens_dashboard", "dashboard_id"),
+        Index("idx_share_tokens_active", "is_active", "expires_at"),
+    )
+
+    dashboard = relationship("DashboardModel", backref="share_tokens", passive_deletes=True)
+    creator = relationship("UserModel")
+
+
+
+class AppModel(Base):
+    """
+    Represents a registered external application (e.g. a customer's website)
+    that can embed dashboards via domain-locked iframe links.
+    """
+
+    __tablename__ = "apps"
+
+    app_id = Column(UUID(as_uuid=True), primary_key=True, default=uuid4)
+    created_by = Column(
+        UUID(as_uuid=True), ForeignKey("user.id"), nullable=False
+    )
+    company_name = Column(Text, nullable=False)
+    domain_url = Column(Text, nullable=False)  # bare hostname, e.g. "fedex.com"
+    is_active = Column(Boolean, nullable=False, default=True)
+    created_at = Column(
+        DateTime(timezone=True), nullable=False, server_default=func.now()
+    )
+
+    __table_args__ = (
+        Index("idx_apps_created_by", "created_by"),
+        Index("idx_apps_active", "is_active"),
+    )
+
+    creator = relationship("UserModel")
+
+
+
+class DashboardAllowedDomainModel(Base):
+    """
+    Join table linking dashboards to allowed app domains.
+    A dashboard can have multiple allowed domains, and each domain
+    is an app registered by the user.
+    """
+
+    __tablename__ = "dashboard_allowed_domains"
+
+    dashboard_id = Column(
+        UUID(as_uuid=True),
+        ForeignKey("dashboard.id", ondelete="CASCADE"),
+        primary_key=True,
+    )
+    app_id = Column(
+        UUID(as_uuid=True),
+        ForeignKey("apps.app_id", ondelete="CASCADE"),
+        primary_key=True,
+    )
+    added_at = Column(
+        DateTime(timezone=True), nullable=False, server_default=func.now()
+    )
+
+    dashboard = relationship("DashboardModel")
+    app = relationship("AppModel")
+
+
+
+class OntologyVersionModel(Base):
+    """
+    Stores ontology versions generated for a datasource connection.
+    """
+
+    __tablename__ = "ontology_version"
+
+    id = Column(UUID(as_uuid=True), primary_key=True, default=uuid4)
+    datasource_connection_id = Column(
+        UUID(as_uuid=True),
+        ForeignKey("database_connection.id", ondelete="CASCADE"),
+        nullable=False,
+    )
+    version_number = Column(Integer, nullable=False, default=1)
+    version_label = Column(String, nullable=False)
+    status = Column(String, nullable=False, default="draft")
+    is_base = Column(Boolean, nullable=False, default=False)
+    ontology_json = Column(Text, nullable=False)
+    ontology_ttl = Column(Text, nullable=True)
+    graph_json = Column(Text, nullable=False)
+    created_by = Column(UUID(as_uuid=True), ForeignKey("user.id"), nullable=True)
+    created_at = Column(DateTime(timezone=True), nullable=False, server_default=func.now())
+
+
+class OntologyEnrichmentSessionModel(Base):
+    """
+    Stores one enrichment Q&A session tied to an ontology version.
+    """
+
+    __tablename__ = "ontology_enrichment_session"
+
+    id = Column(UUID(as_uuid=True), primary_key=True, default=uuid4)
+    datasource_connection_id = Column(
+        UUID(as_uuid=True),
+        ForeignKey("database_connection.id", ondelete="CASCADE"),
+        nullable=False,
+    )
+    base_ontology_version_id = Column(
+        UUID(as_uuid=True),
+        ForeignKey("ontology_version.id", ondelete="CASCADE"),
+        nullable=False,
+    )
+    status = Column(String, nullable=False, default="in_progress")
+    questions_json = Column(Text, nullable=False, default="[]")
+    answers_json = Column(Text, nullable=False, default="{}")
+    created_by = Column(UUID(as_uuid=True), ForeignKey("user.id"), nullable=True)
+    created_at = Column(DateTime(timezone=True), nullable=False, server_default=func.now())
+    completed_at = Column(DateTime(timezone=True), nullable=True)
+
+
+# ─── Observability Models ────────────────────────────────────────────────────
+
+LLMTraceStatusEnum = SqlEnum("success", "error", "timeout", "cancelled", name="llm_trace_status")
+AIServiceEnum = SqlEnum(
+    "probe_mode", "ai_assistant", "text_enhancement", "ontology_refinement",
+    "insights_generation", "query_generation", "chart_creation",
+    "ontology_sync_table", "ontology_generate_table_description", "ontology_generate_column_description",
+    "other",
+    name="ai_service_type",
+)
+
+
+class LLMPricingModel(Base):
+    """Provider pricing table — used to compute estimated cost per trace."""
+
+    __tablename__ = "llm_pricing"
+
+    id = Column(UUID(as_uuid=True), primary_key=True, default=uuid4)
+    provider = Column(String(50), nullable=False)
+    model_name = Column(String(100), nullable=False)
+    prompt_cost_per_1k = Column(Numeric(12, 8), nullable=False, default=0)
+    completion_cost_per_1k = Column(Numeric(12, 8), nullable=False, default=0)
+    effective_from = Column(Date, nullable=False)
+    effective_to = Column(Date, nullable=True)
+    created_at = Column(DateTime(timezone=True), nullable=False, server_default=func.now())
+
+
+class LLMTraceModel(Base):
+    """One record per LLM call. Central trace table for AI observability."""
+
+    __tablename__ = "llm_trace"
+
+    id = Column(UUID(as_uuid=True), primary_key=True, default=uuid4)
+    session_id = Column(String(256), nullable=True, index=True)
+    chart_id = Column(UUID(as_uuid=True), nullable=True, index=True)
+    project_id = Column(
+        UUID(as_uuid=True),
+        ForeignKey("project.id", ondelete="SET NULL"),
+        nullable=True,
+        index=True,
+    )
+    user_id = Column(
+        UUID(as_uuid=True),
+        ForeignKey("user.id", ondelete="SET NULL"),
+        nullable=True,
+        index=True,
+    )
+    ai_service = Column(AIServiceEnum, nullable=False, default="probe_mode")
+    llm_provider = Column(String(50), nullable=True)
+    model_name = Column(String(100), nullable=True)
+    prompt_tokens = Column(Integer, nullable=True, default=0)
+    completion_tokens = Column(Integer, nullable=True, default=0)
+    total_tokens = Column(Integer, nullable=True, default=0)
+    estimated_cost_usd = Column(Numeric(12, 8), nullable=True, default=0)
+    latency_ms = Column(Integer, nullable=True)
+    prompt_text = Column(Text, nullable=True)
+    completion_text = Column(Text, nullable=True)
+    sql_generated = Column(Text, nullable=True)
+    sql_retries = Column(Integer, nullable=True, default=0)
+    schema_tables_used = Column(JSONB, nullable=True)
+    agent_steps = Column(JSONB, nullable=True)
+    status = Column(LLMTraceStatusEnum, nullable=False, default="success")
+    error_message = Column(Text, nullable=True)
+    created_at = Column(DateTime(timezone=True), nullable=False, server_default=func.now(), index=True)
+
+    project = relationship("ProjectModel", foreign_keys=[project_id])
+    user = relationship("UserModel", foreign_keys=[user_id])
+
+
+class DailyUsageRollupModel(Base):
+    """Hourly-aggregated token and cost roll-up per project / user / service."""
+
+    __tablename__ = "daily_usage_rollup"
+
+    id = Column(UUID(as_uuid=True), primary_key=True, default=uuid4)
+    rollup_date = Column(Date, nullable=False, index=True)
+    project_id = Column(
+        UUID(as_uuid=True),
+        ForeignKey("project.id", ondelete="CASCADE"),
+        nullable=True,
+        index=True,
+    )
+    user_id = Column(
+        UUID(as_uuid=True),
+        ForeignKey("user.id", ondelete="SET NULL"),
+        nullable=True,
+    )
+    ai_service = Column(AIServiceEnum, nullable=False)
+    model_name = Column(String(100), nullable=True)
+    total_calls = Column(Integer, nullable=False, default=0)
+    total_prompt_tokens = Column(BigInteger, nullable=False, default=0)
+    total_completion_tokens = Column(BigInteger, nullable=False, default=0)
+    total_cost_usd = Column(Numeric(14, 8), nullable=False, default=0)
+    error_count = Column(Integer, nullable=False, default=0)
+    avg_latency_ms = Column(Integer, nullable=True)
+    computed_at = Column(DateTime(timezone=True), nullable=False, server_default=func.now())
+
+    project = relationship("ProjectModel", foreign_keys=[project_id])
+    user = relationship("UserModel", foreign_keys=[user_id])

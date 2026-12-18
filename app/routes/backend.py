@@ -6,7 +6,11 @@ use dependency injection for DB session and user authentication.
 
 from uuid import UUID
 from typing import Optional
+import asyncio
 import traceback
+import logging
+
+logger = logging.getLogger(__name__)
 from fastapi import (
     APIRouter,
     status,
@@ -18,20 +22,21 @@ from fastapi import (
     Body,
     Query,
     BackgroundTasks,
+    UploadFile,
     WebSocket,
     WebSocketDisconnect
 )
+from fastapi.responses import PlainTextResponse
 from sqlalchemy.orm import Session
 from sqlalchemy.exc import SQLAlchemyError
 
-from app.core.db import get_db
+from app.core.db import get_db, get_pool_status
 from app.utils.token_parser import get_current_user
 
 # Schema imports
 from app.schemas import (
     ProjectRequest,
     UpdateProjectRequest,
-    UpdateProjectKpiInfoRequest,
     UpdateUserRequest,
     CreateSuperUserRequest,
     DBConnectionRequest,
@@ -62,6 +67,9 @@ from app.schemas import (
     TrinoQueryRequest,
     TrinoQueryResponse,
     QueryExecutionRequest,
+    SubmitOntologyAnswersRequest,
+    EnrichmentChatRequest,
+    EnrichmentChatResponse,
     DashboardStatsResponse,
     PinnedChartsCountResponse,
     BusinessInsightsRequest,
@@ -70,6 +78,14 @@ from app.schemas import (
     LatestBusinessInsightResponse,
     ConnectionStatsResponse,
     ConnectionCheckResponse,
+    SaveHomeInsightRequest,
+    SaveHomeInsightResponse,
+    GetHomeInsightsResponse,
+    OntologyVersionResponse,
+    StartOntologyEnrichmentResponse,
+    GenerateKpiQueriesRequest,
+    RegenerateKpiRequest,
+    GenerateKpiQueriesResponse,
 )
 
 # Service imports
@@ -83,7 +99,6 @@ from app.services.project import (
     list_users_all_dashboard,
     delete_dashboard,
     update_project,
-    update_project_kpi_info,
     delete_project,
     update_dashboard,
     update_role,
@@ -93,11 +108,14 @@ from app.services.project import (
     blacklist_service,
     update_blacklist_service,
     read_data_service,
+    generate_kpi_queries_service,
+    regenerate_kpi_service,
 )
 
 from app.services.db_connection import (
     create_database_connection,
     get_connections,
+    get_connection_ds_graph,
     update_db_connection,
     delete_db_connection,
     get_connection_stats,
@@ -143,19 +161,61 @@ from app.services.project_insights import (
     get_latest_business_insight_service,
 )
 
+from app.services.query_executor import ConnectorQueryError
+from app.utils.access import ensure_datasource_access
 from app.services.generate_queries import (
     generate_and_store_charts,
     execute_external_query,
 )
 
 from app.services.nl2sql import generate_nl_sql
+from app.services.ontology import (
+    bootstrap_ontology,
+    get_latest_ontology,
+    get_latest_ontology_ttl,
+    start_enrichment,
+    enrichment_chat_message,
+    submit_enrichment_answers,
+    validate_latest_ontology_ttl,
+    process_pbit_upload,
+    generate_catalog,
+    get_catalog_status,
+)
 
 from app.services.multiple_db_generate_queries import generate_trino_queries_service
 
-
+from app.services.home_insights import (
+    save_home_insight_service,
+    get_home_insights_service,
+    delete_home_insight_service,
+)
 
 
 backend_router = APIRouter(prefix="/api/v1/backend", tags=["backend"])
+
+
+@backend_router.get("/health/pool-status")
+async def get_pool_status_endpoint():
+    """
+    Get database connection pool status for monitoring.
+    Returns pool metrics including size, checked in/out connections, and overflow.
+    """
+    try:
+        status_data = get_pool_status()
+
+        utilization_pct = (status_data['checked_out'] / (status_data['pool_size'] + status_data['max_overflow'])) * 100
+
+        return {
+            "status": "healthy" if utilization_pct < 80 else "warning" if utilization_pct < 95 else "critical",
+            "pool": status_data,
+            "utilization_percentage": round(utilization_pct, 2),
+            "available_connections": status_data['pool_size'] + status_data['max_overflow'] - status_data['checked_out']
+        }
+    except Exception as e:
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"Failed to get pool status: {str(e)}"
+        )
 
 
 @backend_router.post("/create-project", status_code=status.HTTP_201_CREATED)
@@ -196,6 +256,11 @@ async def add_database_connection(
     """
     return await create_database_connection(project_id, token_payload, data, db,background_tasks)
 
+async def _wait_for_disconnect(ws: WebSocket) -> None:
+    while (await ws.receive())["type"] != "websocket.disconnect":
+        pass
+
+
 @backend_router.websocket("/ws/progress/{task_id}")
 async def ws_progress(ws: WebSocket, task_id: str):
     await ws.accept()
@@ -204,15 +269,29 @@ async def ws_progress(ws: WebSocket, task_id: str):
         await ws.send_json({"type": "error", "message": "Invalid taskId"})
         await ws.close()
         return
+    # Wait for the next message or the client leaving, whichever comes first. A connector's task can
+    # wait days for the client to install, and a handler stuck on the queue alone would never notice
+    # the client leaving, and would hang the server's shutdown. The queue stays registered, so a
+    # reloaded page can subscribe again and nothing is lost.
+    gone = asyncio.ensure_future(_wait_for_disconnect(ws))
+    getter = None
     try:
         while True:
-            msg = await queue.get()
+            getter = asyncio.ensure_future(queue.get())
+            await asyncio.wait({getter, gone}, return_when=asyncio.FIRST_COMPLETED)
+            if not getter.done():
+                logger.debug(f"Client disconnected from task {task_id}")
+                break
+            msg = getter.result()
             if msg is None:
                 break  # worker finished
             await ws.send_json(msg)
     except WebSocketDisconnect:
-        print(f"Client disconnected from task {task_id}")
+        logger.debug(f"Client disconnected from task {task_id}")
     finally:
+        gone.cancel()
+        if getter is not None and not getter.done():
+            getter.cancel()
         try:
             await ws.close()
         except:
@@ -239,6 +318,136 @@ async def get_connections_route(
         dict: The connections for the project.
     """
     return await get_connections(project_id, db, token_payload)
+
+
+@backend_router.get(
+    "/connections/{connection_id}/ds-graph", status_code=status.HTTP_200_OK
+)
+async def get_connection_ds_graph_route(
+    connection_id: UUID = Path(..., description="Connection ID to get DS graph for"),
+    db: Session = Depends(get_db),
+    token_payload: dict = Depends(get_current_user),
+):
+    return await get_connection_ds_graph(connection_id, db, token_payload)
+
+
+@backend_router.post(
+    "/connections/{connection_id}/ontology/bootstrap",
+    status_code=status.HTTP_200_OK,
+    response_model=OntologyVersionResponse,
+)
+async def bootstrap_ontology_route(
+    connection_id: UUID,
+    db: Session = Depends(get_db),
+    token_payload: dict = Depends(get_current_user),
+):
+    return await bootstrap_ontology(connection_id, db, token_payload)
+
+
+@backend_router.get(
+    "/connections/{connection_id}/ontology/latest",
+    status_code=status.HTTP_200_OK,
+    response_model=OntologyVersionResponse,
+)
+async def get_latest_ontology_route(
+    connection_id: UUID,
+    db: Session = Depends(get_db),
+    token_payload: dict = Depends(get_current_user),
+):
+    return await get_latest_ontology(connection_id, db, token_payload)
+
+
+@backend_router.post(
+    "/connections/{connection_id}/ontology/catalog/generate",
+    status_code=status.HTTP_200_OK,
+)
+async def generate_catalog_route(
+    connection_id: UUID,
+    db: Session = Depends(get_db),
+    token_payload: dict = Depends(get_current_user),
+):
+    return await generate_catalog(connection_id, db, token_payload)
+
+
+@backend_router.get(
+    "/connections/{connection_id}/ontology/catalog/status",
+    status_code=status.HTTP_200_OK,
+)
+async def get_catalog_status_route(
+    connection_id: UUID,
+    db: Session = Depends(get_db),
+    token_payload: dict = Depends(get_current_user),
+):
+    return await get_catalog_status(connection_id, db, token_payload)
+
+
+@backend_router.get(
+    "/connections/{connection_id}/ontology/latest.ttl",
+    status_code=status.HTTP_200_OK,
+    response_class=PlainTextResponse,
+)
+async def get_latest_ontology_ttl_route(
+    connection_id: UUID,
+    db: Session = Depends(get_db),
+    token_payload: dict = Depends(get_current_user),
+):
+    return await get_latest_ontology_ttl(connection_id, db, token_payload)
+
+
+@backend_router.get(
+    "/connections/{connection_id}/ontology/latest.ttl/validate",
+    status_code=status.HTTP_200_OK,
+)
+async def validate_latest_ontology_ttl_route(
+    connection_id: UUID,
+    db: Session = Depends(get_db),
+    token_payload: dict = Depends(get_current_user),
+):
+    return await validate_latest_ontology_ttl(connection_id, db, token_payload)
+
+
+@backend_router.post(
+    "/connections/{connection_id}/ontology/enrichment/start",
+    status_code=status.HTTP_200_OK,
+    response_model=StartOntologyEnrichmentResponse,
+)
+async def start_enrichment_route(
+    connection_id: UUID,
+    db: Session = Depends(get_db),
+    token_payload: dict = Depends(get_current_user),
+):
+    return await start_enrichment(connection_id, db, token_payload)
+
+
+@backend_router.post(
+    "/connections/{connection_id}/ontology/enrichment/{session_id}/chat",
+    status_code=status.HTTP_200_OK,
+    response_model=EnrichmentChatResponse,
+)
+async def enrichment_chat_route(
+    connection_id: UUID,
+    session_id: UUID,
+    payload: EnrichmentChatRequest,
+    db: Session = Depends(get_db),
+    token_payload: dict = Depends(get_current_user),
+):
+    return await enrichment_chat_message(connection_id, session_id, payload.message, db, token_payload)
+
+
+@backend_router.post(
+    "/connections/{connection_id}/ontology/enrichment/{session_id}/apply",
+    status_code=status.HTTP_200_OK,
+    response_model=OntologyVersionResponse,
+)
+async def apply_enrichment_route(
+    connection_id: UUID,
+    session_id: UUID,
+    payload: SubmitOntologyAnswersRequest,
+    db: Session = Depends(get_db),
+    token_payload: dict = Depends(get_current_user),
+):
+    normalized_answers = [{"question_id": a.question_id, "answer": a.answer} for a in payload.answers]
+    return await submit_enrichment_answers(connection_id, session_id, normalized_answers, db, token_payload)
 
 
 @backend_router.get(
@@ -554,24 +763,6 @@ async def update(
         dict: The updated project.
     """
     return await update_project(project_id, data, db, token_payload)
-
-
-@backend_router.patch(
-    "/projects/{project_id}/kpi-info",
-    status_code=status.HTTP_200_OK,
-)
-async def update_project_kpi_info_route(
-    project_id: UUID = Path(..., description="Project ID to update KPI info for"),
-    data: UpdateProjectKpiInfoRequest = Body(
-        ..., description="Payload containing KPI information for the project"
-    ),
-    db: Session = Depends(get_db),
-    token_payload: dict = Depends(get_current_user),
-):
-    """
-    Update the KPI information for a project.
-    """
-    return await update_project_kpi_info(project_id, data, db, token_payload)
 
 
 @backend_router.delete("/projects/{project_id}", status_code=status.HTTP_200_OK)
@@ -1014,6 +1205,8 @@ def execute_query(
     Returns:
         dict: Query execution result.
     """
+    # Only people in the datasource's project may query it. Outside the try below, so a 403 stays a 403.
+    ensure_datasource_access(db, token_payload, datasource_connection_id)
     try:
         return execute_external_query(
             db=db,
@@ -1022,7 +1215,14 @@ def execute_query(
             token_payload=token_payload,
             from_date=request.from_date,
             to_date=request.to_date,
+            response_format=request.response_format,
+            x_axis=request.x_axis,
+            y_axis=request.y_axis,
         )
+    except ConnectorQueryError:
+        # Keep its status (503 offline, 504 timeout, 429 busy, ...): the catch-all below would make it a 500.
+        raise
+
     except SQLAlchemyError as e:
         # Explicitly re-raise the exception with context
         raise HTTPException(
@@ -1033,8 +1233,8 @@ def execute_query(
         raise HTTPException(status_code=400, detail=f"ValueError: {str(e)}") from e
 
     except Exception as e:
-        # Print the stack trace for debugging purposes
-        traceback.print_exc()
+        # Log the full exception with stack trace
+        logger.exception("Unexpected error executing query", exc_info=True)
         # Explicitly re-raise the unexpected exception with more context
         raise HTTPException(status_code=500, detail="Unexpected error occurred") from e
 
@@ -1199,6 +1399,60 @@ async def get_charts_for_dashboard(
         list: A list of charts associated with the specified dashboard.
     """
     return await get_charts_for_dashboard_service(dashboard_id, db, token_payload)
+
+
+@backend_router.post(
+    "/dashboards/{dashboard_id}/generate-kpi-queries",
+    status_code=status.HTTP_200_OK,
+    response_model=GenerateKpiQueriesResponse,
+)
+async def generate_kpi_queries_route(
+    dashboard_id: UUID = Path(..., description="Dashboard ID to generate KPI queries for"),
+    data: GenerateKpiQueriesRequest = None,
+    db: Session = Depends(get_db),
+    token_payload: dict = Depends(get_current_user),
+):
+    """
+    Generate (or return cached) KPI infographic queries for an Autopilot Dashboard.
+
+    On first call the LLM service analyses the database schema and KPI goals to
+    produce N aggregation SQL descriptors. Results are saved to the dashboard row
+    and returned. Subsequent calls return the stored list without hitting the LLM
+    unless force=True is passed.
+    """
+    return await generate_kpi_queries_service(
+        dashboard_id=dashboard_id,
+        connection_id=data.connection_id,
+        db_schema=data.db_schema,
+        db_type=data.db_type,
+        num_kpis=data.num_kpis,
+        force=data.force,
+        db=db,
+        token_payload=token_payload,
+    )
+
+
+@backend_router.post(
+    "/dashboards/{dashboard_id}/regenerate-kpi",
+    status_code=status.HTTP_200_OK,
+)
+async def regenerate_kpi_route(
+    dashboard_id: UUID = Path(..., description="Dashboard ID"),
+    data: RegenerateKpiRequest = None,
+    db: Session = Depends(get_db),
+    token_payload: dict = Depends(get_current_user),
+):
+    """
+    Regenerate a single KPI query after it failed or returned 0.
+    """
+    return await regenerate_kpi_service(
+        dashboard_id=dashboard_id,
+        connection_id=data.connection_id,
+        label=data.label,
+        failed_query=data.failed_query,
+        db=db,
+        token_payload=token_payload,
+    )
 
 
 @backend_router.delete(
@@ -1557,3 +1811,152 @@ async def generate_project_business_insights(
 #     )
 
 
+@backend_router.get("/admin/engine-stats", status_code=status.HTTP_200_OK)
+async def get_engine_stats(
+    db: Session = Depends(get_db),
+    token_payload: dict = Depends(get_current_user),
+):
+    """
+    Get statistics about external database engine cache.
+
+    Returns cache metrics including:
+    - Number of cached engines
+    - Maximum cache size
+    - Cache utilization percentage
+    - List of cached connection IDs
+
+    This endpoint is useful for monitoring engine pool performance
+    and identifying potential memory issues.
+
+    Returns:
+        dict: Engine cache statistics
+    """
+    from app.core.db import external_engine_manager
+    return external_engine_manager.get_cache_stats()
+
+
+@backend_router.post(
+    "/home-insights",
+    status_code=status.HTTP_201_CREATED,
+    response_model=SaveHomeInsightResponse,
+)
+async def save_home_insight(
+    data: SaveHomeInsightRequest,
+    db: Session = Depends(get_db),
+    token_payload: dict = Depends(get_current_user),
+):
+    """
+    Save an insight to the user's home page.
+    
+    This endpoint allows users to pin important insights to their home page
+    for quick access and monitoring.
+    
+    Args:
+        data (SaveHomeInsightRequest): Insight data including title, description, type, etc.
+        db (Session): The database session
+        token_payload (dict): The authenticated user's token payload
+        
+    Returns:
+        SaveHomeInsightResponse: The saved insight with its ID and metadata
+        
+    Example:
+        POST /api/v1/backend/home-insights
+        {
+            "project_id": "550e8400-e29b-41d4-a716-446655440000",
+            "title": "Revenue Growth Trend",
+            "description": "Monthly revenue has increased by 15% over the last quarter",
+            "insight_type": "positive",
+            "category": "Revenue",
+            "impact": "High",
+            "source": "Sales Database"
+        }
+    """
+    return await save_home_insight_service(
+        data=data.dict(),
+        db=db,
+        token_payload=token_payload
+    )
+
+
+@backend_router.get(
+    "/home-insights",
+    status_code=status.HTTP_200_OK,
+    response_model=GetHomeInsightsResponse,
+)
+async def get_home_insights(
+    project_id: Optional[UUID] = Query(None, description="Filter by project ID"),
+    limit: int = Query(10, description="Maximum number of insights to return", ge=1, le=50),
+    db: Session = Depends(get_db),
+    token_payload: dict = Depends(get_current_user),
+):
+    """
+    Get all saved home insights for the current user.
+    
+    This endpoint retrieves insights that the user has pinned to their home page,
+    ordered by most recent first.
+    
+    Args:
+        project_id (Optional[UUID]): Optional project ID to filter insights
+        limit (int): Maximum number of insights to return (1-50, default 10)
+        db (Session): The database session
+        token_payload (dict): The authenticated user's token payload
+        
+    Returns:
+        GetHomeInsightsResponse: List of home insights and total count
+        
+    Example:
+        GET /api/v1/backend/home-insights?limit=5
+        GET /api/v1/backend/home-insights?project_id=550e8400-e29b-41d4-a716-446655440000
+    """
+    return await get_home_insights_service(
+        db=db,
+        token_payload=token_payload,
+        project_id=project_id,
+        limit=limit
+    )
+
+
+@backend_router.delete(
+    "/home-insights/{insight_id}",
+    status_code=status.HTTP_200_OK,
+)
+async def delete_home_insight(
+    insight_id: UUID = Path(..., description="ID of the insight to delete"),
+    db: Session = Depends(get_db),
+    token_payload: dict = Depends(get_current_user),
+):
+    """
+    Delete a saved home insight.
+    
+    This endpoint removes an insight from the user's home page.
+    Only the user who created the insight can delete it.
+    
+    Args:
+        insight_id (UUID): The ID of the insight to delete
+        db (Session): The database session
+        token_payload (dict): The authenticated user's token payload
+        
+    Returns:
+        dict: Confirmation message
+        
+    Example:
+        DELETE /api/v1/backend/home-insights/550e8400-e29b-41d4-a716-446655440000
+    """
+    return await delete_home_insight_service(
+        insight_id=insight_id,
+        db=db,
+        token_payload=token_payload
+    )
+
+
+@backend_router.post(
+    "/connections/{connection_id}/pbit-upload",
+    status_code=status.HTTP_200_OK,
+)
+async def upload_pbit_file(
+    connection_id: UUID = Path(..., description="Connection ID to import PBIT measures into"),
+    file: UploadFile = None,
+    db: Session = Depends(get_db),
+    token_payload: dict = Depends(get_current_user),
+):
+    return await process_pbit_upload(connection_id, file, db, token_payload)
