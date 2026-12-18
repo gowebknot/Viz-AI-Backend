@@ -21,7 +21,7 @@ from __future__ import annotations
 import re
 from typing import Any
 
-SUPPORTED_DIALECTS = frozenset({"postgres"})
+SUPPORTED_DIALECTS = frozenset({"postgres", "oracle"})
 MAX_TABLES = 5000
 MAX_COLUMNS = 100_000
 
@@ -48,16 +48,20 @@ def map_schema(payload: Any) -> dict[str, Any]:
     """The pushed schema in the direct flow's JSON shape."""
     # Tables in several schemas can share a name. The agent sets search_path to the configured
     # schemas, so a bare name resolves; keep it when unique and qualify only the clashes.
+    # Oracle resolves a bare name in CURRENT_SCHEMA only (the first configured schema, sent as
+    # schema_name), so a table from any other schema always keeps its schema.
     seen: dict[str, int] = {}
     for table in payload.tables:
         seen[table.name] = seen.get(table.name, 0) + 1
 
     tables: list[dict[str, Any]] = []
     for table in payload.tables:
-        clash = seen[table.name] > 1 and bool(table.schema)
+        clash = bool(table.schema) and (
+            seen[table.name] > 1 or (payload.dialect == "oracle" and table.schema != payload.schema_name)
+        )
         columns = []
         for column in table.columns:
-            entry: dict[str, Any] = {"name": column.name, "type": normalize_type(column.type)}
+            entry: dict[str, Any] = {"name": column.name, "type": _column_type(payload.dialect, column.type)}
             if column.enum_values:
                 entry["enum_values"] = list(column.enum_values)
                 if not column.type.endswith("[]"):
@@ -85,6 +89,14 @@ def map_schema(payload: Any) -> dict[str, Any]:
 
 
 # ---- types -------------------------------------------------------------------
+
+
+def _column_type(dialect: str, raw: str) -> str:
+    """Postgres types are spelled as the direct flow spells them. Oracle types are kept as Oracle
+    writes them (NUMBER(12,2), VARCHAR2(50), DATE, TIMESTAMP(6)): the LLM writes Oracle SQL for
+    this datasource, so Oracle's own names are the most useful."""
+    return normalize_type(raw) if dialect == "postgres" else raw.strip()
+
 
 # PostgreSQL's format_type() name -> what str(sqlalchemy_type) gives in the direct flow.
 _SIMPLE = {

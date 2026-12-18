@@ -118,6 +118,7 @@ async def create_connector(
             user_id=_user_id(token_payload),
             name=data.connection_name,
             consent_given=data.consent_given,
+            dialect=data.dialect,
         )
     )
     task_id = str(uuid4())
@@ -129,7 +130,7 @@ async def create_connector(
         connectionId=str(created.connection.id),
         taskId=task_id,
         gatewayAddress=gateway_host.public_gateway_address(),
-        dialect=service.DEFAULT_DIALECT,
+        dialect=created.connector.dialect,
         token=created.token,
         install=gateway_host.install_info(),
     )

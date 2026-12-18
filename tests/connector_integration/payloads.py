@@ -47,3 +47,35 @@ def mall_schema(connector_id: str = "c", *, schema_hash: str = "hash-1", dialect
         min_date="2023-01-01",
         max_date="2025-06-30",
     )
+
+
+def oracle_schema(connector_id: str = "c", *, schema_hash: str = "hash-ora") -> SchemaPayload:
+    return SchemaPayload(
+        connector_id=connector_id,
+        instance_id="i1",
+        dialect="oracle",
+        schema_name="SALES",
+        schema_hash=schema_hash,
+        tables=(
+            SchemaTable(
+                name="ORDERS",
+                schema="SALES",
+                kind="table",
+                columns=(
+                    SchemaColumn("ORDER_ID", "NUMBER(9)", nullable=False),
+                    SchemaColumn("TOTAL", "NUMBER(12,2)"),
+                    SchemaColumn("STATUS", "VARCHAR2(20)"),
+                    SchemaColumn("ORDERED_AT", "TIMESTAMP(6)"),
+                ),
+                primary_key=("ORDER_ID",),
+            ),
+            SchemaTable(
+                name="REGIONS",
+                schema="REF",
+                kind="table",
+                columns=(SchemaColumn("REGION_ID", "NUMBER(4)"), SchemaColumn("NAME", "VARCHAR2(50)")),
+            ),
+        ),
+        min_date="2024-01-01",
+        max_date="2024-12-31",
+    )
